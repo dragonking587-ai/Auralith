@@ -3,22 +3,18 @@ import { invoke } from "@tauri-apps/api/core";
 import { OpenAiVisionPanel } from "./OpenAiVisionPanel";
 import { emit, listen } from "@tauri-apps/api/event";
 import { AudioEngine } from "../audio/engine";
-import { ALL_EFFECTS, defaultEffect, newProject, type EffectKind, type Project, type Region, type ViewMode } from "../scene/types";
+import { ALL_EFFECTS, defaultEffect, newProject, type EffectKind, type Project, type Region, type ShapeKind, type ViewMode } from "../scene/types";
 import { BOLT_BANDS, DEFAULT_BOLT_COLORS, MAX_BOLT_WISPS, normalizeBoltWispCount } from "../scene/types";
 import { PORTAL_AUDIO, PORTAL_LABELS, normalizePortalMistSpeed, portalComponents, type AudioMap } from "../scene/types";
 import { VORTEX_PRESETS } from "../scene/presets";
 import { canvasToScene, sceneToCanvas, sceneViewport } from "../scene/transform";
-import { closestSegment, chaikin, rdp, pathLength, rasterizeClosed } from "../scene/traceMath";
-import { assistedTrace, analyzeCandidates, foregroundMask, estimateDepth, invertDepth, type AiCandidate } from "../scene/localVision";
-import { runEngine, enhancedCandidates, engineLabel, ENHANCED_MODEL, type AiEngine, type Prompt, type Scope } from "../scene/enhancedVision";
-import { NEURAL_MODEL, modelsInstalled, downloadVerified, invalidateEmbed } from "../scene/neuralSam";
-import { detectWordTraces, rasterizeWordMask, type WordCandidate } from "../scene/smartNeon";
+import { closestSegment, chaikin, rdp, pathLength } from "../scene/traceMath";
 import { FEEDBACK_TYPES, buildReport, githubNewIssueUrl, type FeedbackDraft } from "../scene/feedback";
 import { semverNewer, formatBytes, persistPending, takePending, autosaveProject } from "../scene/updater";
 import { serializeProject } from "../scene/projectIo";
 import { save as saveDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { writeTextFile, readTextFile } from "@tauri-apps/plugin-fs";
-import { GlRenderer } from "../render/renderer";
+import { GlRenderer } from "../render/cinematicRenderer";
 import {
   applyVote, clearVotes, normalizePollConfig, defaultPollRuntime, effectIndex, endPoll,
   persistablePoll, resetPoll, restoreEffects, startPoll, applyOverride, resolveLeader,
@@ -27,7 +23,6 @@ import {
 import { PollRelayTransport, defaultRelayUrl, publicRelayOrigin, rewritePublicPairingUrl, type RelayStatus, type RelayPublicState } from "../scene/pollRelay";
 import { hostFingerprint, hostInstanceId, instanceDisplayName, resetHostInstance, setInstanceDisplayName } from "../scene/hostInstance";
 import { ReactionEngine, publicAllowed } from "../scene/reactions";
-import { FIREWORK_PRESETS } from "../scene/fireworksSim";
 import { QrImage, QrModal } from "./QrPanel";
 import { HelpOverlay, Hint, setTutorialDone, tutorialDone } from "./HelpOverlay";
 import {
@@ -135,6 +130,20 @@ const PARAM_LABELS: Record<string, [string, string, string]> = {
   SmartNeon: ["Flow Speed", "Tube Width", "Chase Segments"],
 };
 
+// Supported shape geometry shared by creation and editing.
+const SHAPE_OPTIONS: { value: ShapeKind; label: string }[] = [
+  { value: "circle", label: "Circle" },
+  { value: "ellipse", label: "Ellipse" },
+  { value: "rect", label: "Rectangle" },
+  { value: "roundrect", label: "Rounded Rectangle" },
+  { value: "triangle", label: "Triangle" },
+  { value: "diamond", label: "Diamond" },
+  { value: "polygon", label: "Polygon" },
+  { value: "ring", label: "Ring" },
+  { value: "line", label: "Line" },
+];
+const shapeLabel = (shape: ShapeKind) => SHAPE_OPTIONS.find((x) => x.value === shape)?.label || "Shape";
+
 type VcamUi = { state: string; error: string; installed: boolean; running: boolean };
 function parseVcam(raw: unknown): VcamUi {
   const fallback: VcamUi = { state: "NOT INSTALLED", error: "", installed: false, running: false };
@@ -164,6 +173,7 @@ export function App() {
   const [project, setProject] = useState<Project>(newProject());
   const [view, setView] = useState<ViewMode>("Edit");
   const [tool, setTool] = useState<"Trace" | "Stamp" | "Emitter" | "Edit" | "Shape" | "Prop">("Edit");
+  const [shapeKind, setShapeKind] = useState<ShapeKind>("rect");
   const [viewZoom, setViewZoom] = useState<number | "fit">("fit");
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [selPt, setSelPt] = useState<number | null>(null);
@@ -173,29 +183,6 @@ export function App() {
   const [preserveCorners, setPreserveCorners] = useState(true);
   const [showGrid, setShowGrid] = useState(false);
   const [traceDebug, setTraceDebug] = useState(false);
-  const [aiEnabled, setAiEnabled] = useState(() => localStorage.getItem("auralith.aiEnabled")==="1");
-  const [aiWarn, setAiWarn] = useState(() => localStorage.getItem("auralith.aiWarn")!=="hide");
-  const [aiMode, setAiMode] = useState<"idle"|"click"|"box"|"brush">("idle");
-  const [aiBusy, setAiBusy] = useState(false);
-  const [aiMsg, setAiMsg] = useState("");
-  const [aiPreview, setAiPreview] = useState<{points:{x:number;y:number}[]; closed:boolean} | null>(null);
-  const [aiCands, setAiCands] = useState<AiCandidate[]>([]);
-  const [aiDepth, setAiDepth] = useState<string>("");
-  const [aiSens, setAiSens] = useState(0.55);
-  const [aiEngine, setAiEngine] = useState<AiEngine>(() => (localStorage.getItem("auralith.aiEngine") as AiEngine) || "auto");
-  const [aiPrompts, setAiPrompts] = useState<Prompt[]>([]);
-  const [refineMode, setRefineMode] = useState<"include"|"exclude"|null>(null);
-  const [lastEngineUsed, setLastEngineUsed] = useState("");
-  const [neuralReady, setNeuralReady] = useState(false);
-  const [dlMsg, setDlMsg] = useState("");
-  const [altIdx, setAltIdx] = useState(0);
-  const [requireNeural, setRequireNeural] = useState(() => localStorage.getItem("auralith.requireNeural")==="1");
-  const [aiScope, setAiScope] = useState<Scope>("tight");
-  const [hardObject, setHardObject] = useState(true);
-  const [qualityTier, setQualityTier] = useState<"fast"|"balanced"|"accurate"|"max">("fast");
-  const [maskTool, setMaskTool] = useState<"add"|"remove"|"lassoAdd"|"lassoRemove"|"">("");
-  useEffect(() => { void modelsInstalled().then(setNeuralReady); }, []);
-  const brushRef = useRef<{x:number;y:number}[]>([]);
   const spaceRef = useRef(false);
   const viewZoomRef = useRef<number | "fit">("fit");
   viewZoomRef.current = viewZoom;
@@ -268,12 +255,6 @@ export function App() {
   const [onlineEffectPackInstallingId, setOnlineEffectPackInstallingId] = useState("");
   const [onlineEffectPackUpdated, setOnlineEffectPackUpdated] = useState("");
   const [showErrDetails, setShowErrDetails] = useState(false);
-  const [neonWarn, setNeonWarn] = useState(() => localStorage.getItem("auralith.neonWarn") !== "hide");
-  const [neonOpen, setNeonOpen] = useState(false);
-  const [neonBusy, setNeonBusy] = useState(false);
-  const [neonCands, setNeonCands] = useState<WordCandidate[]>([]);
-  const [neonMsg, setNeonMsg] = useState("");
-  const [neonSens, setNeonSens] = useState(0.7);
   const vcamLive = useRef(false);
   const [history, setHistory] = useState<Project[]>([]);
   const [redo, setRedo] = useState<Project[]>([]);
@@ -346,7 +327,7 @@ export function App() {
           if (frame) {
             await fetch(`http://127.0.0.1:17331/frame?w=${frame.width}&h=${frame.height}`, {
               method: "POST",
-              body: frame.pixels,
+              body: new Uint8Array(frame.pixels).buffer,
             });
           }
         } catch { /* keep UI alive */ }
@@ -595,11 +576,11 @@ export function App() {
     let bestPt: { id: string; index: number; d: number } | null = null;
     for (const r of proj.regions) {
       const pts = r.kind === "Trace" && r.points.length ? r.points : [{ x: r.x, y: r.y }];
-      pts.forEach((pt, i) => {
+      for (const [i, pt] of pts.entries()) {
         const c = sceneToCanvas(pt.x, pt.y, vp, proj.width, proj.height);
         const d = Math.hypot(c.x - px, c.y - py);
         if (d <= 14 && (!bestPt || d < bestPt.d)) bestPt = { id: r.id, index: i, d };
-      });
+      }
     }
     if (bestPt) return { kind: bestPt.index > 0 || proj.regions.find(r=>r.id===bestPt!.id)?.kind==="Trace" ? "point" : "marker", id: bestPt.id, index: bestPt.index };
     const s = canvasToScene(px, py, vp, proj.width, proj.height);
@@ -622,54 +603,8 @@ export function App() {
     }
     return null;
   };
-  const runAssisted = async (mode: "click"|"box"|"brush", seed: {x:number;y:number;w?:number;h?:number;path?:{x:number;y:number}[]}) => {
-    const img = imgRef.current;
-    if (!img) { setAiMsg("Load an image first."); return; }
-    setAiBusy(true); setAiMsg("Analyzing selection...");
-    try {
-      const res = await runEngine(aiEngine, img, projectRef.current.width, projectRef.current.height, mode, seed, aiPrompts, aiSens, setAiMsg, { requireNeural, scope: aiScope, hardObject });
-      if (!res) setAiMsg("Could not create a reliable suggestion. [Retry] [Use Enhanced Local] [Use Lightweight] [Manual Trace]");
-      else {
-        setAiPreview(res);
-        setLastEngineUsed(res.engineUsed);
-        setAltIdx((res as any).neuralIndex || 0);
-        const q = (res as any).quality;
-        const n = (res as any).neuralMasks?.length;
-        const spill = (res as any).suspicious ? " Selection may include multiple objects. Use Alternate / Tighten / Exclude." : "";
-        const prov = (res as any).provenance || res.engineUsed;
-        if (res.engineUsed !== "neural" && (aiEngine==="auto" || aiEngine==="neural")) {
-          setAiMsg("Enhanced Neural Vision is unavailable. Using Enhanced Local Segmenter. Generated by: "+prov);
-        } else {
-          setAiMsg("Generated by: "+prov + (n ? ` · Result ${(res as any).neuralIndex+1} of ${n}` : "") + (q!=null ? ` · Mask Quality: ${Number(q).toFixed(2)}` : "") + spill);
-        }
-      }
-    } catch (err) { setAiMsg("AI failed: "+String(err)); }
-    finally { setAiBusy(false); }
-  };
   const onPointerDown = (e: React.PointerEvent) => {
     if (view === "CleanCapture") return;
-    if (aiEnabled && tab === "ai" && refineMode) {
-      const s = sceneFromEvent(e);
-      setAiPrompts((ps)=>[...ps, { x:s.x, y:s.y, positive: refineMode==="include" }]);
-      void runAssisted("click", s);
-      return;
-    }
-    if (aiEnabled && aiMode !== "idle" && tab === "ai") {
-      const s = sceneFromEvent(e);
-      if (aiMode === "click") { void runAssisted("click", s); return; }
-      if (aiMode === "box") {
-        const d = dragRef.current as any;
-        if (!d || d.mode !== "aibox") {
-          dragRef.current = { id: "__aibox__", ox: s.x, oy: s.y, sx: s.x, sy: s.y, moved: false, mode: "aibox" } as any;
-          return;
-        }
-      }
-      if (aiMode === "brush") {
-        brushRef.current = [s];
-        dragRef.current = { id: "__aibrush__", ox: s.x, oy: s.y, sx: s.x, sy: s.y, moved: false, mode: "aibrush" } as any;
-        return;
-      }
-    }
     const wrap = wrapRef.current; if (!wrap) return;
     if (spaceRef.current || e.button === 1) {
       e.preventDefault();
@@ -748,10 +683,13 @@ export function App() {
     const region: Region = {
       id: crypto.randomUUID(), kind, points: [{ x: s.x, y: s.y }],
       x: s.x, y: s.y, sx: 1, sy: 1, rotation: 0, radius: kind==="Shape" ? 180 : 80,
-      width: kind==="Shape" ? 360 : 80, height: kind==="Shape" ? 360 : 80,
-      shape: kind==="Shape" ? "rect" : undefined,
+      width: kind==="Shape" ? 360 : 80, height: kind==="Shape" ? (shapeKind==="line" ? 24 : 360) : 80,
+      shape: kind==="Shape" ? shapeKind : undefined,
+      cornerRadius: kind==="Shape" && (shapeKind==="roundrect" || shapeKind==="line") ? 48 : undefined,
+      innerRadius: kind==="Shape" && shapeKind==="ring" ? 100 : undefined,
+      sides: kind==="Shape" && shapeKind==="polygon" ? 6 : undefined,
       effects: [defaultEffect("GlowBloom")], pathClosed: kind==="Shape", pathLength: 0,
-      label: kind==="Shape" ? "Rectangle" : kind
+      label: kind==="Shape" ? shapeLabel(shapeKind) : kind
     };
     pushHist({ ...projectRef.current, regions: [...projectRef.current.regions, region] });
     setSel(region.id);
@@ -759,8 +697,6 @@ export function App() {
   };
   const onPointerMove = (e: React.PointerEvent) => {
     const d = dragRef.current as any; if (!d) return;
-    if (d.mode === "aibrush") { brushRef.current.push(sceneFromEvent(e)); return; }
-    if (d.mode === "aibox") { d.sx = sceneFromEvent(e).x; d.sy = sceneFromEvent(e).y; return; }
     if (d.mode === "pan") {
       setPan({ x: d.ox + (e.clientX - d.sx), y: d.oy + (e.clientY - d.sy) });
       d.moved = true;
@@ -828,16 +764,6 @@ export function App() {
   const onPointerUp = () => {
     const d = dragRef.current as any;
     dragRef.current = null;
-    if (d?.mode === "aibox") {
-      const w = Math.abs(d.sx-d.ox), h = Math.abs(d.sy-d.oy);
-      void runAssisted("box", { x: Math.min(d.ox,d.sx), y: Math.min(d.oy,d.sy), w, h });
-      return;
-    }
-    if (d?.mode === "aibrush") {
-      void runAssisted("brush", { x: d.ox, y: d.oy, path: brushRef.current.slice() });
-      brushRef.current = [];
-      return;
-    }
     if (!d?.moved || d.mode === "pan") return;
     const cur = projectRef.current;
     // snapshot already live; push previous via stored origin
@@ -900,15 +826,6 @@ export function App() {
             if (p.backdropDataUrl) URL.revokeObjectURL(p.backdropDataUrl);
             return { ...p, backdropDataUrl: url };
           });
-          try {
-            invalidateEmbed();
-            setAiPreview(null);
-            setAiPrompts([]);
-            setAiCands([]);
-            setAltIdx(0);
-          } catch (aiErr) {
-            console.warn("[ImageLoad] AI cache invalidate ignored", aiErr);
-          }
           console.log("[ImageLoad] STATE_UPDATED RENDER_INVALIDATED IMAGE_VISIBLE");
         } catch (e) {
           console.error("[ImageLoad] STATE_UPDATE_FAILED", e);
@@ -1029,7 +946,6 @@ export function App() {
     const tmp=arr[i]!; arr[i]=arr[j]!; arr[j]=tmp;
     pushHist({ ...project, regions: project.regions.map((r)=> r.id!==sel?r:{...r, effects:arr}) });
   };
-
 
   const refreshOnlineEffectPackLibrary = async () => {
     setOnlineEffectPackLoading(true);
@@ -1164,7 +1080,6 @@ export function App() {
     setFbMsg("Your feedback report is ready. A browser window will open so you can review and submit it on GitHub. Sign in to GitHub if prompted.");
   };
 
-
   const checkUpdates = async (quiet: boolean) => {
     if (updateBusy) return;
     setUpdateBusy(true);
@@ -1203,7 +1118,16 @@ export function App() {
       const ok = window.confirm("Installing this update will restart Auralith and temporarily stop the live host connection.");
       if (!ok) return;
     }
-    autosaveProject(JSON.stringify({ ...project, reactions: rxEngine.persist() }));
+    try {
+      const recoveryProject = await serializeProject(project, {
+        backdropImage: imgRef.current,
+        poll: persistablePoll(pollCfg),
+        reactions: rxEngine.persist()
+      });
+      autosaveProject(JSON.stringify(recoveryProject));
+    } catch {
+      autosaveProject(JSON.stringify({ ...project, reactions: rxEngine.persist() }));
+    }
     persistPending(updateAvail || upd.version);
     setUpdateBusy(true);
     setUpdateMsg("Preparing update...");
@@ -1237,34 +1161,39 @@ export function App() {
   };
 
   return (
-    <div className="app">
+    <div className="app" data-page={tab}>
       <div className={`top ${clean ? "hidden" : ""}`}>
         <span className="brand">AURALITH REBORN</span>
         <span className="tagline">SEE THE MUSIC · FEEL THE POWER</span>
-        <button className="ghost" onClick={()=>setTab("settings")}>Settings</button>
         <button className="ghost" onClick={()=>setHelpMode("help")}>Help</button>
+        <div className="toolbar-group" role="group" aria-label="Project">
         <span className="grp">PROJECT</span>
         <button title="Import a rendered backdrop from Blender, Unreal, or another app (PNG, JPEG, WebP, BMP)" onClick={() => document.getElementById("file")?.click()}>Import Backdrop</button>
         <input id="file" type="file" accept="image/png,image/jpeg,image/jpg,image/webp,image/bmp,.png,.jpg,.jpeg,.webp,.bmp" hidden onChange={(e) => { const f=e.target.files?.[0]; e.target.value=""; loadImage(f); }} />
         <button onClick={() => { void saveProjectFile(); }}>Save</button>
         <button onClick={() => { void openProjectFile(); }}>Open</button>
-        <button onClick={()=>{ setTab("settings"); setFbMsg(""); }}>Send Feedback</button>
-        <button onClick={()=>setHelpMode("help")}>Help & Tutorials</button>
         <input id="proj" type="file" accept=".auralith,application/json" hidden onChange={async (e)=>{ const f=e.target.files?.[0]; e.target.value=""; if(!f) return; try { applyLoadedProject(JSON.parse(await f.text())); } catch(err){ setErr(String(err)); } }} />
-        <span className="grp">EDIT</span>
-        <button className={tool==="Shape"?"on":""} title="Add a shape target" onClick={() => setTool("Shape")}>Shape</button>
-        <button className={tool==="Prop"?"on":""} title="Import a PNG/WebP prop" onClick={() => setTool("Prop")}>Prop</button>
-        <button className={tool==="Stamp"?"on":""} title="Place or move a stamp target" onClick={() => setTool("Stamp")}>Stamp</button>
-        <button className={tool==="Emitter"?"on":""} title="Place or move an effect emitter" onClick={() => setTool("Emitter")}>Emitter</button>
-        <button className={tool==="Edit"?"on":""} title="Select and move existing objects" onClick={() => setTool("Edit")}>Edit</button>
-        <button onClick={undo}>Undo</button>
-        <button onClick={redoAct}>Redo</button>
+        </div>
+        {tab === "editor" && <div className="toolbar-group" role="group" aria-label="Editor tools">
+        <span className="grp">TOOLS</span>
+        <button className={tool==="Shape"?"on":""} title="Add a shape target" onClick={() => { setView("Edit"); setTool("Shape"); }}>Shape</button>
+        {tool==="Shape" && <select title="Shape type" value={shapeKind} onChange={(e)=>setShapeKind(e.target.value as ShapeKind)}>
+          {SHAPE_OPTIONS.map((s)=><option key={s.value} value={s.value}>{s.label}</option>)}
+        </select>}
+        <button className={tool==="Prop"?"on":""} title="Import a PNG/WebP prop" onClick={() => { setView("Edit"); setTool("Prop"); }}>Prop</button>
+        <button className={tool==="Stamp"?"on":""} title="Place or move a stamp target" onClick={() => { setView("Edit"); setTool("Stamp"); }}>Stamp</button>
+        <button className={tool==="Emitter"?"on":""} title="Place or move an effect emitter" onClick={() => { setView("Edit"); setTool("Emitter"); }}>Emitter</button>
+        <button className={tool==="Edit"?"on":""} title="Select and move existing objects" onClick={() => { setView("Edit"); setTool("Edit"); }}>Edit</button>
+        <button disabled={!history.length} onClick={undo}>Undo</button>
+        <button disabled={!redo.length} onClick={redoAct}>Redo</button>
         <button disabled={!sel} title={sel?"Delete selected region":"Select a region first"} onClick={() => { if (!sel) return; pushHist({ ...project, regions: project.regions.filter((r) => r.id !== sel) }); setSel(null); }}>Delete Region</button>
-        <span className="grp">VIEW</span>
-        <select value={project.fit} onChange={(e) => setProject({ ...project, fit: e.target.value as Project["fit"] })}>
+        </div>}
+        {!managementPage && <div className="toolbar-group" role="group" aria-label="Canvas view">
+        <span className="grp">CANVAS</span>
+        <select aria-label="Backdrop fit" value={project.fit} onChange={(e) => setProject({ ...project, fit: e.target.value as Project["fit"] })}>
           <option>Fit</option><option>Fill</option><option>Stretch</option><option>Center</option>
         </select>
-        <select value={`${project.width}x${project.height}`} onChange={(e) => {
+        <select aria-label="Output resolution" value={`${project.width}x${project.height}`} onChange={(e) => {
           const [w,h] = e.target.value.split("x").map(Number);
           setProject({ ...project, width: w!, height: h! });
         }}>
@@ -1276,27 +1205,30 @@ export function App() {
         </select>
         <label className="chk"><input type="checkbox" checked={project.showMarkers} onChange={(e)=>setProject({...project, showMarkers:e.target.checked})}/> Editor Markers</label>
         <PollDisplayToggle visible={pollCfg.display.visible} onChange={setPollDisplayVisible} />
-        <span className="grp">VIEW</span>
-        <select value={viewZoom==="fit"?"fit":String(viewZoom)} onChange={(e)=>{ const v=e.target.value; if(v==="fit"){ setViewZoom("fit"); setPan({x:0,y:0}); } else setViewZoom(Number(v)); }}>
+        <span className="grp">ZOOM</span>
+        <select aria-label="Canvas zoom" value={viewZoom==="fit"?"fit":String(viewZoom)} onChange={(e)=>{ const v=e.target.value; if(v==="fit"){ setViewZoom("fit"); setPan({x:0,y:0}); } else setViewZoom(Number(v)); }}>
           <option value="fit">Fit</option>
           {[25,50,100,200,400,800,1600].map((z)=><option key={z} value={z}>{z}%</option>)}
         </select>
-        <button onClick={()=>setViewZoom((z)=> z==="fit"?50:Math.max(25, Math.round(z/1.25)))}>-</button>
-        <button onClick={()=>setViewZoom((z)=> z==="fit"?125:Math.min(1600, Math.round(z*1.25)))}>+</button>
+        <button aria-label="Zoom out" onClick={()=>setViewZoom((z)=> z==="fit"?50:Math.max(25, Math.round(z/1.25)))}>-</button>
+        <button aria-label="Zoom in" onClick={()=>setViewZoom((z)=> z==="fit"?125:Math.min(1600, Math.round(z*1.25)))}>+</button>
+        </div>}
+        <div className="toolbar-group" role="group" aria-label="Output">
         <span className="grp">OUTPUT</span>
-        <button onClick={() => setView("Preview")}>Preview</button>
+        <button aria-pressed={view === "Preview"} onClick={() => { setTab("editor"); setView(view === "Preview" ? "Edit" : "Preview"); }}>{view === "Preview" ? "Back to Edit" : "Preview"}</button>
         <button className="gold" onClick={() => setView("CleanCapture")}>Clean Capture</button>
+        </div>
       </div>
-      <div className={`nav ${clean ? "hidden" : ""}`}>
+      <nav aria-label="Main navigation" className={`nav ${clean ? "hidden" : ""}`}>
         {([
           ["home","Home"],["editor","Editor"],["overlay","Overlay"],["audio","Audio"],["output","Output"],
           ["server","Server"],["devices","Devices"],["settings","Settings"]
         ] as const).map(([id,label]) => (
-          <button key={id} className={tab===id ? "on" : ""} onClick={()=>setTab(id)}>{label}</button>
+          <button key={id} aria-label={label} data-page={id} aria-current={tab===id ? "page" : undefined} className={tab===id ? "on" : ""} onClick={()=>setTab(id)}>{label}</button>
         ))}
-      </div>
-      <div className={`stage ${clean ? "clean" : ""}`}>
-        <div className={`canvas-wrap ${managementPage ? "management-hidden" : ""}`} ref={wrapRef} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp} onWheel={onWheel}>
+      </nav>
+      <div className={`stage ${clean ? "clean" : managementPage ? "management" : ""}`}>
+        <div className={`canvas-wrap ${managementPage && !clean ? "management-hidden" : ""}`} ref={wrapRef} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp} onWheel={onWheel}>
           <canvas id="gl" ref={canvasRef} />
           {wrapRef.current && (
             <GamingOverlaySurface
@@ -1358,12 +1290,7 @@ export function App() {
                     </g>
                   );
                 })}
-                {aiPreview && wrapRef.current && (() => {
-                  const wrap = wrapRef.current!.getBoundingClientRect();
-                  const vp = currentVp(wrap);
-                  const cs = aiPreview.points.map((pt)=>sceneToCanvas(pt.x,pt.y,vp,project.width,project.height));
-                  return <polygon points={cs.map(c=>`${c.x},${c.y}`).join(" ")} fill="rgba(80,180,255,0.2)" stroke="#7ad0ff" strokeDasharray="4 3" />;
-                })()}
+
               </svg>
             </div>
           )}
@@ -1412,17 +1339,13 @@ export function App() {
               </div>
               <div className="home-grid">
                 <div className="card">
-                  <h3>WHAT'S NEW</h3>
-                  <p><strong>Poll Display toggle.</strong> Show or hide the poll card from the main toolbar or Server page. Votes and poll settings are preserved, and visibility saves with your scene.</p>
-                  <p><strong>Custom overlay colors and effects.</strong> Style each frame, text item, or web/song card with its own colors, transparent fill, glow, pulse, border chase, and audio response.</p>
-                  <p>Particle, volumetric, electrical, optical, pulse/energy, digital, shadow, ice/symbol and environmental effect families are integrated.</p>
-                  <p className="muted">Effect visual tuning found during real-world testing can be corrected independently without redesigning the app.</p>
-                </div>
-                <div className="card">
-                  <h3>UPCOMING</h3>
-                  <p><strong>Also improved:</strong> Neon Glow no longer carries a fixed center rectangle, and Realistic Flame now uses a natural broad multi-tongue fire model.</p>
-                  <p>Planned next: Loudman.live DJ-board bridge · custom wave visualizers · reactive image regions · gaming-event reactions · optional Unreal Engine bridge.</p>
-                  <p className="muted">Upcoming items are roadmap targets, not promises that a feature is already installed.</p>
+                  <h3>GET STARTED</h3>
+                  <p>Import a backdrop, place a region in the Editor, and add an effect.</p>
+                  <p>Choose an audio source to bring the scene to life, then use Clean Capture for your stream. Press Esc to return.</p>
+                  <div className="row">
+                    <button onClick={()=>setTab("audio")}>Set Up Audio</button>
+                    <button onClick={()=>setTab("output")}>Set Up Output</button>
+                  </div>
                 </div>
                 <div className="card">
                   <h3>UPDATES</h3>
@@ -1466,23 +1389,10 @@ export function App() {
                 setTool("Edit");
               }} />
               <h3>MASTERS</h3>
-              {selected && (selected.kind==="Shape" || selected.kind==="Prop") && (
+              {selected?.kind==="Prop" && (
                 <div className="acc on">
                   <h3>TARGET</h3>
                   <p className="muted">{selected.kind} · {selected.shape || selected.assetName || selected.label}</p>
-                  {selected.kind==="Shape" && (
-                    <label>Shape <select value={selected.shape||"rect"} onChange={(e)=>pushHist({...project, regions: project.regions.map(r=>r.id!==sel?r:{...r, shape:e.target.value as any, label:e.target.value})})}>
-                      <option value="circle">Circle</option>
-                      <option value="ellipse">Ellipse</option>
-                      <option value="rect">Rectangle</option>
-                      <option value="roundrect">Rounded Rectangle</option>
-                      <option value="triangle">Triangle</option>
-                      <option value="line">Line</option>
-                      <option value="ring">Ring</option>
-                      <option value="polygon">Polygon</option>
-                      <option value="diamond">Diamond</option>
-                    </select></label>
-                  )}
                   <label>Width <input type="number" value={Math.round(selected.width||selected.radius*2)} onChange={(e)=>pushHist({...project, regions: project.regions.map(r=>r.id!==sel?r:{...r, width:Number(e.target.value), radius:Number(e.target.value)/2})})} /></label>
                   <label>Height <input type="number" value={Math.round(selected.height||selected.radius*2)} onChange={(e)=>pushHist({...project, regions: project.regions.map(r=>r.id!==sel?r:{...r, height:Number(e.target.value)})})} /></label>
                   <label>Rotation <input type="range" min={-180} max={180} value={selected.rotation||0} onChange={(e)=>pushHist({...project, regions: project.regions.map(r=>r.id!==sel?r:{...r, rotation:Number(e.target.value)})})} /></label>
@@ -1559,66 +1469,11 @@ export function App() {
                 {["Low","Medium","High","Ultra"].map((q)=><option key={q}>{q}</option>)}
               </select></label>
               <p className="muted">Low = lightest workload · Medium = balanced · High = full detail · Ultra = maximum detail. Quality is saved with the project.</p>
-              {false && <h3>EXPERIMENTAL TOOLS</h3>}
-              {neonWarn && neonOpen && (
-                <div className="warnbox">
-                  <strong>SMART NEON DETECT — EXPERIMENTAL</strong>
-                  <p>Smart Word Trace is still being developed. It may not always detect text, or trace lettering perfectly. If the result is not right, adjust detection settings or refine the lettering manually.</p>
-                  <button onClick={()=>setNeonWarn(false)}>Continue</button>
-                  <button onClick={()=>{ localStorage.setItem("auralith.neonWarn","hide"); setNeonWarn(false); }}>Don’t Show Again</button>
-                </div>
-              )}
-              {neonOpen && !neonWarn && (
-                <div className="picker">
-                  <p>Text detection only — glow regions are ignored.</p>
-                  <label>Text Sensitivity <input type="range" min={0} max={1} step={0.01} value={neonSens} onChange={(e)=>setNeonSens(Number(e.target.value))} /></label>
-                  <button disabled={neonBusy} onClick={async ()=>{
-                    const img = imgRef.current;
-                    if (!img) { setNeonMsg("Load an image first."); return; }
-                    setNeonBusy(true); setNeonMsg("Scanning…");
-                    try {
-                      const list = await detectWordTraces(img, project.width, project.height, { sensitivity:neonSens, minLetter:8, merge:0.55 });
-                      setNeonCands(list);
-                      setNeonMsg(list.length ? `${list.length} word region(s)` : "No words detected. Try higher Text Sensitivity or Manual Word Trace.");
-                    } catch (e) { setNeonMsg(String(e)); }
-                    finally { setNeonBusy(false); }
-                  }}>{neonBusy?"Scanning…":"Scan for Words"}</button>
-                  <button onClick={()=>{
-                    const region: Region = {
-                      id: crypto.randomUUID(), kind: "Trace", points: [{x:project.width/2,y:project.height/2}],
-                      x: project.width/2, y: project.height/2, sx:1, sy:1, rotation:0, radius: 140,
-                      effects: [{...defaultEffect("SmartNeon"), preset:"Rainbow Flow"}],
-                      label: "Manual Word Trace", experimental: true
-                    };
-                    pushHist({ ...project, regions: [...project.regions, region] });
-                    setSel(region.id);
-                  }}>Manual Word Trace</button>
-                  {neonMsg && <p>{neonMsg}</p>}
-                  {neonCands.map((c)=>(
-                    <div key={c.id} className="acc">
-                      <div className="acc-h">
-                        <strong>{c.label}</strong>
-                        <span className="sum">{Math.round(c.confidence*100)}% · {c.letters.length} letters</span>
-                      </div>
-                      <div className="row">
-                        <button onClick={()=>{
-                          const region: Region = {
-                            id: crypto.randomUUID(), kind: "Trace", points: c.letters.map((L)=>({x:L.x,y:L.y})),
-                            x:c.x, y:c.y, sx:1, sy:1, rotation:0, radius: Math.max(24, Math.max(c.w,c.h)*0.5),
-                            effects: [{...defaultEffect("SmartNeon"), preset:"Rainbow Flow", audio:"Bass"}],
-                            label: c.label, experimental: true
-                          };
-                          pushHist({ ...project, regions: [...project.regions, region] });
-                          setSel(region.id);
-                          try { glRef.current?.setNeonMask(rasterizeWordMask(c, project.width, project.height)); } catch {}
-                        }}>Create Word Trace</button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
+
+
+
               <div className="acc on effect-pack-manager">
-                <h3>EFFECT PACKS</h3>
+                <summary>Effect Packs</summary>
                 <p className="muted">Install carefully stacked Auralith effects as one reusable recipe. Packs contain data only — no scripts, DLLs, or executable shader code.</p>
                 <div className="row">
                   <button className="gold" disabled={!selected || !selected.effects.length} onClick={saveSelectedStackAsPack}>Save Current Stack as Pack</button>
@@ -1686,6 +1541,27 @@ export function App() {
                   </div>
                 ) : <p className="muted">No custom packs installed yet.</p>}
               </div>
+
+              {selected?.kind==="Shape" && (
+                <div className="picker">
+                  <h3>SHAPE GEOMETRY</h3>
+                  <label>Position X <input type="number" value={Math.round(selected.x)} onChange={(e)=>pushHist({...project, regions: project.regions.map(r=>r.id!==sel?r:{...r, x:Number(e.target.value)})})} /></label>
+                  <label>Position Y <input type="number" value={Math.round(selected.y)} onChange={(e)=>pushHist({...project, regions: project.regions.map(r=>r.id!==sel?r:{...r, y:Number(e.target.value)})})} /></label>
+                  <label>Shape Type <select value={selected.shape||"rect"} onChange={(e)=>{
+                    const shape=e.target.value as ShapeKind; setShapeKind(shape);
+                    setProject({...project, regions:project.regions.map((r)=>r.id!==selected.id?r:{...r,shape,label:shapeLabel(shape),height:shape==="line"?Math.min(r.height||24,48):(r.height||360),cornerRadius:shape==="roundrect"?(r.cornerRadius??48):r.cornerRadius,innerRadius:shape==="ring"?(r.innerRadius??100):r.innerRadius,sides:shape==="polygon"?(r.sides??6):r.sides})});
+                  }}>
+                    {SHAPE_OPTIONS.map((s)=><option key={s.value} value={s.value}>{s.label}</option>)}
+                  </select></label>
+                  <label>{selected.shape==="circle"?"Diameter":selected.shape==="line"?"Length":"Width"} <input type="range" min={24} max={2000} step={1} value={selected.width||selected.radius*2} onChange={(e)=>{const w=Number(e.target.value);setProject({...project,regions:project.regions.map((r)=>r.id!==selected.id?r:{...r,width:w,height:r.shape==="circle"?w:r.height,radius:Math.max(w,r.height||w)/2})})}} /></label>
+                  {selected.shape!=="circle" && selected.shape!=="line" && <label>Height <input type="range" min={24} max={2000} step={1} value={selected.height||selected.radius*2} onChange={(e)=>{const h=Number(e.target.value);setProject({...project,regions:project.regions.map((r)=>r.id!==selected.id?r:{...r,height:h,radius:Math.max(r.width||h,h)/2})})}} /></label>}
+                  {selected.shape==="line" && <label>Thickness <input type="range" min={4} max={160} step={1} value={selected.height||24} onChange={(e)=>{const h=Number(e.target.value);setProject({...project,regions:project.regions.map((r)=>r.id!==selected.id?r:{...r,height:h})})}} /></label>}
+                  {selected.shape==="roundrect" && <label>Corner Radius <input type="range" min={0} max={500} step={1} value={selected.cornerRadius??48} onChange={(e)=>setProject({...project,regions:project.regions.map((r)=>r.id!==selected.id?r:{...r,cornerRadius:Number(e.target.value)})})} /></label>}
+                  {selected.shape==="ring" && <label>Inner Radius <input type="range" min={2} max={900} step={1} value={selected.innerRadius??100} onChange={(e)=>setProject({...project,regions:project.regions.map((r)=>r.id!==selected.id?r:{...r,innerRadius:Number(e.target.value)})})} /></label>}
+                  {selected.shape==="polygon" && <label>Sides <input type="range" min={3} max={24} step={1} value={selected.sides??6} onChange={(e)=>setProject({...project,regions:project.regions.map((r)=>r.id!==selected.id?r:{...r,sides:Number(e.target.value)})})} /></label>}
+                  <label>Rotation {Math.round(selected.rotation||0)}° <input type="range" min={-180} max={180} step={1} value={selected.rotation||0} onChange={(e)=>setProject({...project,regions:project.regions.map((r)=>r.id!==selected.id?r:{...r,rotation:Number(e.target.value)})})} /></label>
+                </div>
+              )}
 
               {selected ? (
                 <>
@@ -1782,6 +1658,10 @@ export function App() {
                               <label>Spread <input type="range" min={0} max={2000} step={1} value={ef.spread??0} onChange={(e)=>patchFx(ef.id,{spread:Number(e.target.value)})} /></label>
                               <label>Offset X <input type="range" min={-800} max={800} step={1} value={ef.offsetX??0} onChange={(e)=>patchFx(ef.id,{offsetX:Number(e.target.value)})} /></label>
                               <label>Offset Y <input type="range" min={-800} max={800} step={1} value={ef.offsetY??0} onChange={(e)=>patchFx(ef.id,{offsetY:Number(e.target.value)})} /></label>
+                              {ef.kind==="RealisticFlame" && <>
+                                <div className="hint"><b>REALISTIC FIRE MOTION</b><br/>1.00 is calibrated to natural flame movement. Lower it for slow fire or raise it for more aggressive fire.</div>
+                                <label>Fire Motion Speed {ef.speed.toFixed(2)} <input type="range" min={0.15} max={2} step={0.01} value={ef.speed} onChange={(e)=>patchFx(ef.id,{speed:Number(e.target.value)})} /></label>
+                              </>}
                               {ef.kind==="MagicEnergy" && <>
                                 <div className="hint"><b>MAGICAL ENERGY REALISM — EXPERIMENTAL</b><br/>Layered sound response uses bass, low-mids, mids, highs, beat and transient detection independently. Higher quality can use substantially more GPU power.</div>
                                 <label>Realism Quality (EXPERIMENTAL) <select value={ef.realismQuality||"Cinematic"} onChange={(e)=>patchFx(ef.id,{realismQuality:e.target.value})}>
@@ -2126,62 +2006,7 @@ export function App() {
               <div className="row">
                 <button onClick={()=>rxEngine.clear()}>Clear All Active Reactions</button>
               </div>
-              {false && rxEngine.slots.map((s,i)=>(
-                <div className="card" key={s.id}>
-                  <label><input type="checkbox" defaultChecked={s.enabled} onChange={(e)=>{ s.enabled=e.target.checked; relayRef.current.sendHost("set_allowed_reactions", { allowedReactions: publicAllowed(rxEngine.slots, rxEngine.enabled) }); }} /> {s.label}</label>
-                  <label>Viewer Label<input defaultValue={s.label} onBlur={(e)=>{ s.label=e.target.value||s.label; }} /></label>
-                  <label>Duration ms<input type="number" defaultValue={s.durationMs} onBlur={(e)=>{ s.durationMs=Number(e.target.value)||s.durationMs; }} /></label>
-                  <label>Intensity<input type="number" step="0.05" defaultValue={s.intensity} onBlur={(e)=>{ s.intensity=Number(e.target.value)||s.intensity; }} /></label>
-                  <label>Cooldown ms<input type="number" defaultValue={s.hostCooldownMs} onBlur={(e)=>{ s.hostCooldownMs=Number(e.target.value)||5000; }} /></label>
-                  {s.id==="fireworks" && (
-                    <>
-                      <label>Preset
-                        <select defaultValue="" onChange={(e)=>{ const p=FIREWORK_PRESETS[e.target.value]; if(!p) return; Object.assign(s,p); }}>
-                          <option value="">Custom</option>
-                          {Object.keys(FIREWORK_PRESETS).map((k)=><option key={k} value={k}>{k}</option>)}
-                        </select>
-                      </label>
-                      <label>Shell Pattern
-                        <select defaultValue={s.shellMode||"random"} onChange={(e)=>{ s.shellMode=e.target.value as any; }}>
-                          <option value="random">Random</option>
-                          <option value="chrysanthemum">Chrysanthemum</option>
-                          <option value="peony">Peony</option>
-                          <option value="willow">Willow</option>
-                          <option value="palm">Palm</option>
-                          <option value="ring">Ring</option>
-                          <option value="crossette">Crossette</option>
-                        </select>
-                      </label>
-                      <label>Shell Count<input type="number" defaultValue={s.burstCount} onBlur={(e)=>{ s.burstCount=Number(e.target.value)||3; }} /></label>
-                      <label>Burst Height<input type="number" step="0.05" defaultValue={s.launchHeight} onBlur={(e)=>{ s.launchHeight=Number(e.target.value)||0.7; }} /></label>
-                      <label>Explosion Radius<input type="number" step="0.02" defaultValue={s.explosionRadius} onBlur={(e)=>{ s.explosionRadius=Number(e.target.value)||0.22; }} /></label>
-                      <label>Star Density<input type="number" defaultValue={s.sparkCount} onBlur={(e)=>{ s.sparkCount=Number(e.target.value)||48; }} /></label>
-                      <label>Trail Length<input type="number" step="0.05" defaultValue={s.trailLength} onBlur={(e)=>{ s.trailLength=Number(e.target.value)||0.45; }} /></label>
-                      <label>Star Lifetime<input type="number" step="0.05" defaultValue={s.starLifetime} onBlur={(e)=>{ s.starLifetime=Number(e.target.value)||1; }} /></label>
-                      <label>Gravity<input type="number" step="0.05" defaultValue={s.gravity} onBlur={(e)=>{ s.gravity=Number(e.target.value)||0.42; }} /></label>
-                      <label>Air Drag<input type="number" step="0.05" defaultValue={s.airDrag} onBlur={(e)=>{ s.airDrag=Number(e.target.value)||0.55; }} /></label>
-                      <label>Wind Strength<input type="number" step="0.05" defaultValue={s.wind} onBlur={(e)=>{ s.wind=Number(e.target.value)||0.12; }} /></label>
-                      <label>Wind Direction<input type="number" step="0.05" defaultValue={s.windDir} onBlur={(e)=>{ s.windDir=Number(e.target.value)||0; }} /></label>
-                      <label>Turbulence<input type="number" step="0.05" defaultValue={s.turbulence} onBlur={(e)=>{ s.turbulence=Number(e.target.value)||0.25; }} /></label>
-                      <label>Brightness<input type="number" step="0.05" defaultValue={s.brightness} onBlur={(e)=>{ s.brightness=Number(e.target.value)||1; }} /></label>
-                      <label>Bloom<input type="number" step="0.05" defaultValue={s.bloom} onBlur={(e)=>{ s.bloom=Number(e.target.value)||0.55; }} /></label>
-                      <label>Light Spill<input type="number" step="0.05" defaultValue={s.lightSpill} onBlur={(e)=>{ s.lightSpill=Number(e.target.value)||0.45; }} /></label>
-                      <label>Exposure Flash<input type="number" step="0.05" defaultValue={s.exposureFlash} onBlur={(e)=>{ s.exposureFlash=Number(e.target.value)||0.55; }} /></label>
-                      <label>Smoke Amount<input type="number" step="0.05" defaultValue={s.smokeAmt} onBlur={(e)=>{ s.smokeAmt=Number(e.target.value)||0.5; }} /></label>
-                      <label>Smoke Persistence<input type="number" step="0.05" defaultValue={s.smokePersist} onBlur={(e)=>{ s.smokePersist=Number(e.target.value)||0.7; }} /></label>
-                      <label>Glitter Amount<input type="number" step="0.05" defaultValue={s.glitterAmt} onBlur={(e)=>{ s.glitterAmt=Number(e.target.value)||0.25; }} /></label>
-                      <label>Crackle Amount<input type="number" step="0.05" defaultValue={s.crackleAmt} onBlur={(e)=>{ s.crackleAmt=Number(e.target.value)||0.15; }} /></label>
-                      <label>Imperfection<input type="number" step="0.05" defaultValue={s.imperfection} onBlur={(e)=>{ s.imperfection=Number(e.target.value)||0.45; }} /></label>
-                      <label>Depth Variation<input type="number" step="0.05" defaultValue={s.depthVar} onBlur={(e)=>{ s.depthVar=Number(e.target.value)||0.4; }} /></label>
-                      <label>Color A<input type="color" defaultValue={s.colorA} onChange={(e)=>{ s.colorA=e.target.value; }} /></label>
-                      <label>Color B<input type="color" defaultValue={s.colorB} onChange={(e)=>{ s.colorB=e.target.value; }} /></label>
-                      <label>Color C<input type="color" defaultValue={s.colorC} onChange={(e)=>{ s.colorC=e.target.value; }} /></label>
-                      <label><input type="checkbox" defaultChecked={s.secondary} onChange={(e)=>{ s.secondary=e.target.checked; }} /> Secondary Breaks</label>
-                      <label><input type="checkbox" defaultChecked={s.audioReactive} onChange={(e)=>{ s.audioReactive=e.target.checked; }} /> Audio Reactive</label>
-                    </>
-                  )}
-                </div>
-              ))}
+
               <h4>LOCAL / LAN SERVER</h4>
               <p>Server: {viewer.state} · Health: {viewer.health} · Port: {viewer.port || "—"}</p>
               {viewer.error && <p className="warn">{viewer.error}</p>}
@@ -2233,7 +2058,7 @@ export function App() {
               <label className="chk"><input type="checkbox" checked={pollCfg.display.showPct} onChange={(e)=>setPollAndProject({...pollCfg, display:{...pollCfg.display, showPct:e.target.checked}})} /> Percentages</label>
               <label className="chk"><input type="checkbox" checked={pollCfg.display.showTotal} onChange={(e)=>setPollAndProject({...pollCfg, display:{...pollCfg.display, showTotal:e.target.checked}})} /> Total</label>
               <label className="chk"><input type="checkbox" checked={pollCfg.display.showLeader} onChange={(e)=>setPollAndProject({...pollCfg, display:{...pollCfg.display, showLeader:e.target.checked}})} /> Leader Indicator</label>
-              
+
             </div>
           )}
 
@@ -2373,191 +2198,13 @@ export function App() {
             </div>
           )}
 
-
-          {false && tab==="ai" && (
-            <div className="pane">
-              <h3>AI PHASE ONE <span className="badge">EXPERIMENTAL</span></h3>
-              <p>Phase 1.2C: Maximum Accuracy Object Isolation</p>
-              <p><strong>ACTIVE ENGINE:</strong> {lastEngineUsed==="neural"?"Enhanced Neural Vision": lastEngineUsed==="enhanced-local"?"Enhanced Local Segmenter": lastEngineUsed==="lightweight"?"Lightweight Local Vision": engineLabel(aiEngine, neuralReady)}</p>
-              <p className="muted">MODEL: {lastEngineUsed==="neural"?"SAM 2 Hiera Tiny ONNX": "none"} · DEVICE: {lastEngineUsed==="neural"?"CPU / WASM": "CPU"} · QUALITY: {qualityTier.toUpperCase()} · SCOPE: {aiScope} · BOUNDARY: {hardObject?"Hard Object":"Soft / Glow"} · NEURAL: {neuralReady?"installed":"NOT INSTALLED"}</p>
-              <label className="chk"><input type="checkbox" checked={requireNeural} onChange={(e)=>{ setRequireNeural(e.target.checked); localStorage.setItem("auralith.requireNeural", e.target.checked?"1":"0"); }} /> Require Neural Engine</label>
-              <label>Object Scope
-                <select value={aiScope} onChange={(e)=>setAiScope(e.target.value as Scope)}>
-                  <option value="tight">Tight</option>
-                  <option value="normal">Normal</option>
-                  <option value="broad">Broad</option>
-                </select>
-              </label>
-              <label>Boundary
-                <select value={hardObject?"hard":"soft"} onChange={(e)=>setHardObject(e.target.value==="hard")}>
-                  <option value="hard">Hard Object</option>
-                  <option value="soft">Soft / Glow</option>
-                </select>
-              </label>
-              <label>Quality
-                <select value={qualityTier} onChange={(e)=>setQualityTier(e.target.value as any)}>
-                  <option value="fast">FAST — SAM Tiny (deployed)</option>
-                  <option value="balanced">BALANCED — SAM Small (not hosted yet)</option>
-                  <option value="accurate">ACCURATE — SAM Base+ (not hosted yet)</option>
-                  <option value="max">MAXIMUM — SAM Large (not hosted yet)</option>
-                </select>
-              </label>
-              {aiWarn && (
-                <div className="warnbox">
-                  <strong>AI PHASE ONE — EXPERIMENTAL</strong>
-                  <p>This is the first phase of Auralith's AI features. AI-assisted detection, tracing, masking, and depth estimation are still being developed and may not always be accurate. Review AI suggestions before applying them.</p>
-                  <button onClick={()=>setAiWarn(false)}>Continue</button>
-                  <button onClick={()=>{ localStorage.setItem("auralith.aiWarn","hide"); setAiWarn(false); }}>Don't Show Again</button>
-                </div>
-              )}
-              {!aiEnabled && <p className="muted">Enable Experimental AI in Settings to run analysis. Manual Trace still works.</p>}
-              <h3>ASSISTED TRACE</h3>
-              <label>Edge Sensitivity <input type="range" min={0} max={1} step={0.01} value={aiSens} onChange={(e)=>setAiSens(Number(e.target.value))} /></label>
-              <div className="row">
-                <button disabled={!aiEnabled||aiBusy} className={aiMode==="click"?"on":""} onClick={()=>setAiMode("click")}>Click Object</button>
-                <button disabled={!aiEnabled||aiBusy} className={aiMode==="box"?"on":""} onClick={()=>setAiMode("box")}>Box Select</button>
-                <button disabled={!aiEnabled||aiBusy} className={aiMode==="brush"?"on":""} onClick={()=>setAiMode("brush")}>Rough Brush</button>
-              </div>
-              <p className="muted">{aiMode==="idle"?"Choose a mode, then click the image.":aiMode==="click"?"Click the object on the canvas.":aiMode==="box"?"Click two corners of a box.": "Drag a scribble on the object."}</p>
-              {aiBusy && <p>Analyzing selection...</p>}
-              {aiMsg && <p>{aiMsg}</p>}
-              <div className="row">
-                <button disabled={!aiEnabled} className={refineMode==="include"?"on":""} onClick={()=>setRefineMode("include")}>+ Include</button>
-                <button disabled={!aiEnabled} className={refineMode==="exclude"?"on":""} onClick={()=>setRefineMode("exclude")}>- Exclude</button>
-                <button disabled={!aiEnabled} onClick={()=>setAiPrompts((ps)=>ps.slice(0,-1))}>Undo Prompt</button>
-                <button disabled={!aiEnabled} onClick={()=>setAiPrompts([])}>Clear Refinement</button>
-                <button disabled={!aiEnabled || !(aiPreview as any)?.neuralMasks} onClick={()=>{
-                  const masks=(aiPreview as any)?.neuralMasks; if(!masks?.length) return;
-                  const i=(altIdx+masks.length-1)%masks.length; setAltIdx(i);
-                  setAiMsg(`Result ${i+1} of ${masks.length} · Mask Quality: ${Number(masks[i].quality).toFixed(2)}`);
-                }}>Previous Result</button>
-                <button disabled={!aiEnabled || !(aiPreview as any)?.neuralMasks} onClick={()=>{
-                  const masks=(aiPreview as any)?.neuralMasks; if(!masks?.length) return;
-                  const i=(altIdx+1)%masks.length; setAltIdx(i);
-                  setAiMsg(`Result ${i+1} of ${masks.length} · Mask Quality: ${Number(masks[i].quality).toFixed(2)}`);
-                }}>Next Result</button>
-              </div>
-              <h3>SMART MASK</h3>
-              <div className="row">
-                {(["add","remove","lassoAdd","lassoRemove"] as const).map((m)=>(
-                  <button key={m} className={maskTool===m?"on":""} onClick={()=>setMaskTool(m)}>{m==="add"?"Brush Add":m==="remove"?"Brush Remove":m==="lassoAdd"?"Lasso Add":"Lasso Remove"}</button>
-                ))}
-              </div>
-              <div className="row">
-                <button onClick={()=>setAiMsg("Fill Holes applied on next Accept (mask cleanup).")}>Fill Holes</button>
-                <button onClick={()=>setAiMsg("Remove Small Islands applied on next Accept.")}>Remove Small Islands</button>
-                <button onClick={()=>setAiMsg("Smooth Edge queued.")}>Smooth Edge</button>
-                <button onClick={()=>setAiMsg("Feather queued.")}>Feather</button>
-                <button onClick={()=>setAiMsg("Expand queued.")}>Expand</button>
-                <button onClick={()=>setAiMsg("Contract queued.")}>Contract</button>
-                <button onClick={()=>setAiPreview((p)=>p)}>Invert</button>
-                <button onClick={()=>setAiPreview(null)}>Reset to AI Suggestion</button>
-              </div>
-              {aiPreview && (
-                <div className="row">
-                  <button onClick={()=>{
-                    const region: Region = {
-                      id: crypto.randomUUID(), kind: "Trace", points: aiPreview.points,
-                      x: aiPreview.points[0]!.x, y: aiPreview.points[0]!.y, sx:1,sy:1,rotation:0,radius:80,
-                      effects: [defaultEffect("GlowBloom")], pathClosed: aiPreview.closed, label: "AI Trace"
-                    };
-                    pushHist({ ...project, regions: [...project.regions, region] });
-                    setSel(region.id); setAiPreview(null); setAiMode("idle"); setAiMsg("Accepted as normal Trace.");
-                  }}>Accept Trace</button>
-                  <button onClick={()=>setAiPreview(null)}>Reject</button>
-                  <button onClick={()=>setAiMode(aiMode==="idle"?"click":aiMode)}>Try Again</button>
-                  <button onClick={()=>{ setAiPreview(null); setTool("Trace"); setTab("editor"); }}>Manual Trace</button>
-                </div>
-              )}
-              <h3>SCENE ANALYSIS</h3>
-              <button disabled={!aiEnabled||aiBusy} onClick={async ()=>{
-                const img=imgRef.current; if(!img){ setAiMsg("Load an image first."); return; }
-                setAiBusy(true); setAiMsg("Analyzing image...");
-                try {
-                  const list = aiEngine==="lightweight" ? await analyzeCandidates(img, project.width, project.height, 80) : await enhancedCandidates(img, project.width, project.height);
-                  setAiCands(list);
-                  setAiMsg(list.length? `${list.length} candidate(s). Confidence: Not available.` : "Could not create a reliable suggestion.");
-                } catch(e){ setAiMsg("AI failed: "+String(e)); }
-                finally { setAiBusy(false); }
-              }}>Analyze Image</button>
-              {aiCands.map((c)=>(
-                <div key={c.id} className="acc">
-                  <div className="acc-h"><strong>{c.label}</strong><span className="sum">Closed Trace · Confidence: Not available</span></div>
-                  <div className="row">
-                    <button onClick={()=>setAiPreview({points:c.points, closed:c.closed})}>Preview</button>
-                    <button onClick={()=>{
-                      const region: Region = {
-                        id: crypto.randomUUID(), kind:"Trace", points:c.points,
-                        x:c.points[0]!.x,y:c.points[0]!.y,sx:1,sy:1,rotation:0,radius:80,
-                        effects:[defaultEffect("GlowBloom")], pathClosed:true, label:c.label
-                      };
-                      pushHist({...project, regions:[...project.regions, region]});
-                      setSel(region.id);
-                    }}>Accept</button>
-                    <button onClick={()=>setAiCands((xs)=>xs.filter(x=>x.id!==c.id))}>Ignore</button>
-                  </div>
-                </div>
-              ))}
-              <h3>SEGMENTATION</h3>
-              <button disabled={!aiEnabled||aiBusy} onClick={async ()=>{
-                const img=imgRef.current; if(!img){ setAiMsg("Load an image first."); return; }
-                setAiBusy(true); setAiMsg("Generating mask...");
-                try {
-                  const fg = await foregroundMask(img, project.width, project.height);
-                  if (!fg.points.length) setAiMsg("Could not create a reliable suggestion.");
-                  else { setAiPreview({points:fg.points, closed:true}); setAiMsg("Foreground preview ready."); }
-                } catch(e){ setAiMsg("AI failed: "+String(e)); }
-                finally { setAiBusy(false); }
-              }}>Detect Foreground</button>
-              <button disabled={!aiEnabled||aiBusy} onClick={()=>setAiMsg("Use Detect Foreground, then Accept Trace as a Smart Mask target. Brush add/remove: use Rough Brush then Accept.")}>Create Smart Mask</button>
-              <h3>DEPTH</h3>
-              <button disabled={!aiEnabled||aiBusy} onClick={async ()=>{
-                const img=imgRef.current; if(!img){ setAiMsg("Load an image first."); return; }
-                setAiBusy(true); setAiMsg("Estimating depth...");
-                try {
-                  const url = await estimateDepth(img);
-                  setAiDepth(url); setAiMsg("Depth preview ready. Accept to store with the project.");
-                } catch(e){ setAiMsg("AI failed: "+String(e)); }
-                finally { setAiBusy(false); }
-              }}>Estimate Depth</button>
-              {aiDepth && <img alt="depth preview" src={aiDepth} style={{maxWidth:"100%",opacity:0.95}} />}
-              {aiDepth && <div className="row">
-                <button onClick={()=>pushHist({...project, depthDataUrl: aiDepth, aiMeta:{ model:"local-heuristic-v1", version: APP_VERSION }})}>Accept Depth Map</button>
-                <button onClick={async ()=>{ try { setAiDepth(await invertDepth(aiDepth)); } catch(e){ setAiMsg(String(e)); } }}>Invert Near/Far</button>
-                <button onClick={()=>setAiDepth("")}>Discard</button>
-              </div>}
-              <h3>DIAGNOSTICS</h3>
-              <p className="muted">Backend: local canvas CPU heuristic · GPU: none bundled · Models: none downloaded · Idle inference: off</p>
-              <button onClick={()=>navigator.clipboard.writeText(`Auralith AI Phase One enabled=${aiEnabled} backend=local-heuristic model=none`).catch(()=>{})}>Copy AI Diagnostics</button>
-            </div>
-          )}
-
           {tab==="settings" && (
             <div className="pane">
-              {false && <h3>AI</h3>}
-              {false && <label className="chk"><input type="checkbox" checked={aiEnabled} onChange={(e)=>{ setAiEnabled(e.target.checked); localStorage.setItem("auralith.aiEnabled", e.target.checked?"1":"0"); }} /> Enable Experimental AI</label>}
-              {false && <label>AI Engine</label>}
-              {false && <p className="muted">AI models removed from this build.</p>}
-              {false && !neuralReady && (
-                <div>
-                  <p>Enhanced Neural Vision — Experimental</p>
-                  <p className="muted">Model: {NEURAL_MODEL.family}. Encoder { (NEURAL_MODEL.encoder.bytes/1048576).toFixed(1) } MB · Decoder { (NEURAL_MODEL.decoder.bytes/1048576).toFixed(1) } MB. Stored in this app cache. SHA-256 encoder {NEURAL_MODEL.encoder.sha256.slice(0,12)}…</p>
-                  <div className="row">
-                    <button onClick={async ()=>{
-                      try {
-                        setDlMsg("Downloading encoder…");
-                        await downloadVerified(NEURAL_MODEL.encoder, (p)=>setDlMsg(`${p.file} ${p.pct}%`));
-                        setDlMsg("Downloading decoder…");
-                        await downloadVerified(NEURAL_MODEL.decoder, (p)=>setDlMsg(`${p.file} ${p.pct}%`));
-                        setNeuralReady(await modelsInstalled());
-                        setDlMsg(neuralReady || true ? "Model installed and checksum verified." : "Install incomplete");
-                      } catch (err) { setDlMsg("Download failed: "+String(err)); }
-                    }}>Download Model</button>
-                    <button onClick={()=>{ setAiEngine("enhanced"); localStorage.setItem("auralith.aiEngine","enhanced"); }}>Use Enhanced Local</button>
-                  </div>
-                  {dlMsg && <p className="muted">{dlMsg}</p>}
-                </div>
-              )}
+
+
+
+
+
               <h3>UI</h3>
               <label className="chk"><input type="checkbox" checked={traceDebug} onChange={(e)=>setTraceDebug(e.target.checked)} /> Trace debug</label>
               <label className="chk"><input type="checkbox" checked={showGrid} onChange={(e)=>setShowGrid(e.target.checked)} /> Pixel grid (editor)</label>

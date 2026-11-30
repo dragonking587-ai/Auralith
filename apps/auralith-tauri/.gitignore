@@ -2,3 +2,6 @@ node_modules
 dist
 src-tauri/target
 dist-install
+
+playwright-report/
+test-results/
