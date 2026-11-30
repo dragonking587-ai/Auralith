@@ -136,5 +136,5 @@ export function buildPathField(
 
 export function fieldKey(r: Region, w: number, h: number) {
   const pts = r.points.map((p) => `${p.x|0},${p.y|0}`).join(";");
-  return `${r.id}|${r.kind}|${r.pathClosed ? 1 : 0}|${w}x${h}|${r.x|0},${r.y|0},${r.width|0},${r.height|0}|${r.alphaThreshold||0}|${pts}`;
+  return `${r.id}|${r.kind}|${r.pathClosed ? 1 : 0}|${w}x${h}|${r.x|0},${r.y|0},${(r.width ?? 0)|0},${(r.height ?? 0)|0}|${r.alphaThreshold||0}|${pts}`;
 }

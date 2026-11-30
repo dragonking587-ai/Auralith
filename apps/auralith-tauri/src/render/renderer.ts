@@ -2,6 +2,7 @@ import type { AudioSnapshot } from "../audio/engine";
 import type { EffectKind, Project } from "../scene/types";
 import { sceneViewport } from "../scene/transform";
 import { buildPathField, buildPropAlphaField, fieldKey, regionGeomMode } from "../scene/pathSdf";
+import { buildShapeField } from "../scene/shapeSdf";
 import type { Region } from "../scene/types";
 import { syncFireworks, type FireCfg } from "../scene/fireworksSim";
 import type { LiveReaction } from "../scene/reactions";
@@ -33,6 +34,11 @@ vec2 warp(vec2 p, float t, float amp){
 }
 float envAR(float x, float atk, float rel){ return smoothstep(0.0, max(atk,0.02), x) * (1.0-smoothstep(1.0-max(rel,0.02), 1.0, x)); }
 vec3 hueShift(vec3 c, float h){ return mix(c, vec3(c.g, c.b, c.r), clamp(abs(h)*2.0, 0.0, 1.0)); }
+// RC49_2_ENGINE_UPGRADE: renderer-only realism helpers. UI/layout/assets are intentionally untouched.
+float h1(float n){ return fract(sin(n*91.713+17.17)*43758.5453123); }
+float sdSeg(vec2 p0, vec2 a0, vec2 b0){ vec2 pa=p0-a0, ba=b0-a0; float den=max(dot(ba,ba),0.00001); float h=clamp(dot(pa,ba)/den,0.0,1.0); return length(pa-ba*h); }
+float softDot(vec2 q, float sharp){ return exp(-dot(q,q)*sharp); }
+vec2 flowWarp(vec2 q, float tt, float amount){ float e=0.035; float nx=fbm(q+vec2(e,0.0)+tt)-fbm(q-vec2(e,0.0)+tt); float ny=fbm(q+vec2(0.0,e)-tt)-fbm(q-vec2(0.0,e)-tt); return q+vec2(ny,-nx)*amount; }
 void main(){
   vec2 uv = gl_FragCoord.xy/uRes;
   vec2 p = (gl_FragCoord.xy - uOrigin)/max(uRadius*(0.35+uP1), 8.0);
@@ -295,10 +301,19 @@ void main(){
     a = beam*turb*m;
     col = mix(uA, uC, exp(-abs(p.x)*30.0));
   } else if (k < 25.5) {
-    float cells = hash(floor(p*(8.0+p0*20.0)+t*(2.0+uHigh*4.0)));
-    float dots = step(0.82-p1*0.2, cells)*exp(-d*1.1);
-    a = dots*m;
-    col = mix(uA, uC, cells);
+    // Energy sparks: short-lived electrical filaments, not generic dots.
+    float energy = 0.0; float hot = 0.0;
+    for(int i=0;i<12;i++){
+      float fi=float(i); float age=fract(t*(0.42+p0*0.85)+h1(fi*7.31));
+      float ang0=6.2831853*h1(fi*11.7+3.0); float spd=0.35+0.75*h1(fi*4.17+9.0);
+      vec2 vel=vec2(cos(ang0),sin(ang0))*spd;
+      vec2 cur=vel*age + vec2(0.0,-0.12*age*age);
+      vec2 prv=vel*max(age-0.08,0.0) + vec2(0.0,-0.12*max(age-0.08,0.0)*max(age-0.08,0.0));
+      float life=(1.0-age)*(1.0-age); float trail=exp(-sdSeg(p,prv,cur)*(72.0+p1*90.0))*life;
+      float core=softDot(p-cur,620.0)*life; energy+=trail*0.72+core*1.35; hot+=core;
+    }
+    a=energy*m*(0.45+uHigh*0.55+uTransient*0.45);
+    col=mix(mix(uB,uA,0.62),uC,clamp(hot,0.0,1.0));
   } else if (k < 26.5) {
     float wisp = fbm(p*1.4+vec2(t*0.08, t*0.05));
     float aura = exp(-d*(0.7+p1))* (0.25+wisp*0.7);
@@ -306,15 +321,31 @@ void main(){
     col = mix(uA, uB, wisp);
     col = mix(col, uC, exp(-d*4.0));
   } else if (k < 27.5) {
-    float bolt = pow(abs(sin(ang*2.0 + n2(vec2(t*8.0, floor(d*12.0)))*6.0)), 18.0+p1*20.0);
-    float fork = pow(abs(sin(ang*5.0+t*3.0)), 22.0)*0.45;
-    a = (bolt+fork)*exp(-d*0.35)*step(0.35, fract(t*(1.2+p0)+uBeat))*m;
-    col = mix(uA, uC, bolt);
+    // Natural lightning: leader path, forks, return stroke and afterglow.
+    float sid=floor(t*(1.2+p0*2.2)); float age=fract(t*(1.2+p0*2.2));
+    float yv=clamp((p.y+1.25)/2.5,0.0,1.0);
+    float coarse=(n2(vec2(floor(yv*14.0),sid*1.73))-0.5)*(0.34+p2*0.34);
+    float fine=(n2(vec2(floor(yv*46.0),sid*4.11+7.0))-0.5)*(0.08+p2*0.12);
+    float center=coarse+fine; float dist=abs(p.x-center);
+    float core=exp(-dist*(115.0+p1*120.0)); float corona=exp(-dist*(16.0+p1*18.0));
+    float ay=0.12+0.55*h1(sid+2.0); float ax=(n2(vec2(floor(ay*14.0),sid*1.73))-0.5)*(0.34+p2*0.34);
+    float dir=mix(-1.0,1.0,step(0.5,h1(sid+9.0)));
+    vec2 ba=vec2(ax,ay*2.5-1.25), bb=ba+vec2(dir*(0.28+0.45*h1(sid+6.0)),0.38+0.48*h1(sid+12.0));
+    float fork=exp(-sdSeg(p,ba,bb)*(72.0+p1*90.0));
+    float flash=exp(-age*24.0)+0.52*exp(-abs(age-0.075)*88.0)+0.22*exp(-abs(age-0.145)*72.0);
+    float after=exp(-age*5.2)*0.16;
+    a=(core*1.55+corona*0.42+fork*0.72)*(flash+after)*(0.52+m*0.72);
+    col=mix(mix(uA,uB,0.38),uC,clamp(core+fork*0.7,0.0,1.0));
   } else if (k < 28.5) {
-    float crawl = exp(-abs(d-0.5)*(10.0+p1*16.0));
-    float walk = exp(-abs(fract(ang*4.0 - t*(0.5+p0))-0.5)*22.0);
-    a = crawl*walk*m;
-    col = mix(uA, uC, walk);
+    // Electric crawl follows the selected edge/path with travelling micro-arcs.
+    float pathv=uUseSdf>0.5?along:(ang/6.2831853+0.5);
+    float edge=uUseSdf>0.5?exp(-abs(d)*(58.0+p1*70.0)):exp(-abs(d-0.55)*(55.0+p1*70.0));
+    float phase=fract(pathv*(5.0+p2*13.0)-t*(0.45+p0*2.2));
+    float packet=exp(-abs(phase-0.5)*(16.0+p2*25.0));
+    float jitter=0.55+0.45*n2(vec2(floor(pathv*70.0),floor(t*18.0)));
+    float filament=edge*(0.16+packet*1.25)*jitter;
+    a=filament*m*(0.45+uHigh*0.7+uTransient*0.3);
+    col=mix(uA,uC,clamp(packet*0.9,0.0,1.0));
   } else if (k < 29.5) {
     float hit = exp(-fract(t*(0.25+p0)+uBeat)* (3.0+p2*6.0));
     a = hit*m*(0.4+p1);
@@ -326,96 +357,38 @@ void main(){
     a = (core+glow)*len*m;
     col = mix(uA, uC, core);
   } else if (k < 31.5) {
-    // Realistic Flame: broad multi-source fire bed inspired by natural open flame.
-    // Multiple independently moving tongues replace the old single center-column/tube look.
-    float sdfMode = step(0.5, uUseSdf);
-    float sideDir = uApply < 0.5 ? -1.0 : 1.0;
-    float y = mix(p.y + 0.72, p.y * sideDir, sdfMode);
-    float x = p.x;
-    float widthCtl = 0.82 + p1*0.72;
-    float heightCtl = 0.72 + p0*0.52 + uBass*0.20 + uBeat*0.10;
-    float motion = 0.72 + p2*1.10 + uMid*0.34;
-    float baseMask = smoothstep(1.18, 0.84, abs(x));
-    float baseNoise = fbmQ(vec2(x*3.25 - t*0.13, y*3.0 - t*(0.62+motion*0.22)), uQ);
-    float base = exp(-abs(y)*5.4) * baseMask * (0.72 + baseNoise*0.62);
-    float flame = base*0.95;
-    float hot = base*0.88;
-    float outer = base;
-
-    for (int i=0; i<9; i++) {
-      float fi = float(i);
-      float center0 = -0.90 + fi*0.225;
-      float seedA = hash(vec2(fi*19.73 + 2.1, 4.7));
-      float seedB = hash(vec2(fi*7.31 + 8.4, 13.2));
-      float hTongue = (0.40 + seedA*0.58) * heightCtl;
-      float yn = clamp(y / max(hTongue, 0.10), 0.0, 1.25);
-      float curl = sin(t*(0.78+seedA*0.72)*motion + fi*1.37 + yn*(3.0+seedB*3.9));
-      curl *= (0.035 + yn*0.155) * (0.60+p2*0.72);
-      float driftN = fbmQ(vec2(fi*1.7 + y*1.8, -t*(0.44+seedB*0.42) + seedA*6.0), uQ);
-      float drift = (driftN-0.5) * (0.05 + yn*0.11);
-      float wind = (p2-0.5)*0.20*y*y + (uMid-0.5)*0.05*y;
-      float cx = center0 + curl + drift + wind;
-      float wTongue = (0.105 + seedB*0.105) * widthCtl * (1.0 + uBass*0.16);
-      float taper = mix(1.0, 0.075, pow(clamp(yn,0.0,1.0), 0.78));
-      float localW = max(0.023, wTongue*taper);
-      float side = abs(x-cx)/localW;
-      float vertical = smoothstep(-0.035,0.05,y) * (1.0-smoothstep(0.76,1.04,yn));
-      float edgeWarp = fbmQ(vec2((x-cx)*7.2 + fi*2.3, y*4.8 - t*(1.02+seedA*0.62)), uQ);
-      float tongue = exp(-side*side*(1.05+yn*0.72)) * vertical;
-      tongue *= 0.66 + edgeWarp*0.72;
-
-      // Thin, curling upper tips keep individual flames separated instead of forming a column.
-      float tipGate = smoothstep(0.43,0.70,yn) * (1.0-smoothstep(0.90,1.08,yn));
-      float tipWave = 0.5 + 0.5*sin(fi*2.1 + t*(1.3+seedB) + yn*7.0);
-      float tip = exp(-side*side*(2.5+tipWave*1.8)) * tipGate * (0.45+tipWave*0.55);
-      tongue += tip*0.72;
-
-      // Natural holes and edge breakup create the black pockets seen in real open flame.
-      float breakup = fbmQ(vec2((x-cx)*9.0 + fi*3.2, y*5.6 - t*(1.25+seedB*0.55)), uQ);
-      tongue *= mix(0.58, 1.18, breakup);
-      float active = step(fi, 5.0 + uQ);
-      flame += tongue*active;
-      hot += tongue * exp(-side*side*3.2) * (1.0-clamp(yn,0.0,1.0)) * 1.12 * active;
-      outer += tongue * (0.58+yn*0.34) * active;
-    }
-
-    float pocketN = fbmQ(vec2(x*6.2 + t*0.09, y*5.3 - t*1.05), uQ);
-    float pocketBand = smoothstep(0.13,0.34,y) * (1.0-smoothstep(0.72,1.08,y));
-    float pockets = smoothstep(0.67,0.84,pocketN) * pocketBand;
-    flame *= 1.0 - pockets*0.48;
-    hot *= 1.0 - pockets*0.78;
-
-    float wispsN = fbmQ(vec2(x*4.7 + sin(y*3.2+t)*0.24, y*2.8 - t*(1.15+motion*0.28)), uQ);
-    float wisps = smoothstep(0.59,0.79,wispsN) * smoothstep(0.26,0.52,y) * (1.0-smoothstep(0.96,1.32,y)) * baseMask;
-    flame += wisps*0.20;
-    outer += wisps*0.36;
-
-    flame *= 0.90 + uBass*0.12 + uBeat*0.18;
-    float flameAlpha = clamp(flame*0.58, 0.0, 1.55);
-    float heat = clamp(hot*0.72 + base*0.44, 0.0, 1.0);
-    float edgeHeat = clamp(outer*0.46, 0.0, 1.0);
-    a = flameAlpha * m * (0.62+p0*0.18);
-    col = mix(uB, uA, clamp(edgeHeat + flameAlpha*0.42, 0.0, 1.0));
-    col = mix(col, uC, heat);
+    // Layered flame body with domain-warped tongues, hot core and audio-fed turbulence.
+    vec2 fp=p; fp.y+=0.28;
+    vec2 wp=flowWarp(fp*vec2(1.25,0.88)+vec2(0.0,-t*0.34),t*0.055,0.24+p2*0.18+uMid*0.09);
+    float yn=clamp((fp.y+1.05)/2.2,0.0,1.0); float taper=0.78*(1.0-yn*0.78);
+    float n=fbmQ(wp*3.25+vec2(0.0,-t*0.42),2.0+p2*1.5);
+    float nFine=fbm(wp*7.0+vec2(4.0,-t*0.8));
+    float edge=taper-abs(fp.x+(n-0.5)*(0.32+p2*0.2));
+    float body=smoothstep(-0.12,0.08,edge+0.12*nFine)*(1.0-smoothstep(0.74,1.08,yn));
+    float tongues=smoothstep(0.34,0.82,n)*smoothstep(0.02,0.42,edge+0.18)*(1.0-yn);
+    float hotcore=smoothstep(0.06,0.34,edge)*smoothstep(0.48,0.95,1.0-yn);
+    float flick=0.82+0.18*n2(vec2(floor(t*18.0),3.7));
+    a=(body*0.72+tongues*0.58+hotcore*0.5)*flick*(0.42+m*0.62+uBass*0.16);
+    col=mix(uB,uA,clamp(1.0-yn+n*0.22,0.0,1.0)); col=mix(col,uC,hotcore*0.72);
   } else if (k < 32.5) {
-    float id = hash(floor(p*vec2(9.0,6.0)+vec2(2.1, floor(t*(0.18+p0*0.2)))));
-    float life = fract(id + t*(0.08+p1*0.16) + uBeat*0.04);
-    float rise = life * (0.9+p0*0.5);
-    vec2 ep = vec2((id-0.5)*(0.55+p2*0.4)*life, -0.55 + rise);
-    float sz = mix(0.035, 0.09, hash(vec2(id,2.2)));
-    float ember = exp(-length(p-ep)/sz) * step(0.62, hash(vec2(id,7.7)));
-    ember *= (1.0-smoothstep(0.72,1.0,life)) * (1.0 + step(0.85,uBeat)*0.8);
-    a = ember*m;
-    col = mix(uA, uB, life);
+    // Embers rise buoyantly, drift in turbulence and cool during their lifetime.
+    float glow=0.0; float heat=0.0;
+    for(int i=0;i<14;i++){ float fi=float(i); float age=fract(t*(0.12+p0*0.28)+h1(fi*13.1));
+      float sx=(h1(fi*7.7)-0.5)*1.35; float rise=-1.0+age*2.15;
+      float drift=sin(age*8.0+fi*2.1)*0.09+(h1(fi*5.2)-0.5)*p2*0.22;
+      vec2 q=p-vec2(sx+drift,rise); float life=sin(3.14159*age);
+      float c=softDot(q,700.0)*life; float halo=softDot(q,105.0)*life; glow+=c+halo*0.28; heat+=c*(1.0-age); }
+    a=glow*m*(0.34+uBass*0.28+uHigh*0.24); col=mix(uB,uA,clamp(heat,0.0,1.0)); col=mix(col,uC,clamp(heat*0.55,0.0,1.0));
   } else if (k < 33.5) {
-    float id = hash(floor(p*22.0 + 4.0));
-    float life = fract(id*2.7 + t*(1.6+p0+uHigh*1.4+uBeat));
-    vec2 vel = vec2((id-0.5)*(1.1+p1), 0.55+id*0.7);
-    vec2 sp = vel*life*0.85;
-    float trail = exp(-abs(dot(p-sp, normalize(vel+1e-4)))*28.0) * exp(-length(p-sp)*10.0);
-    float spark = exp(-length(p-sp)*26.0) + trail*0.45;
-    a = spark*m*(1.0-life)*step(0.55,id);
-    col = mix(uC, uA, 1.0-life);
+    // Sparks use ballistic trajectories, gravity, incandescent cores and short luminous trails.
+    float sparks=0.0; float sparkHot=0.0;
+    for(int i=0;i<16;i++){ float fi=float(i); float age=fract(t*(0.3+p0*0.75)+h1(fi*9.31));
+      float theta=mix(-2.85,-0.30,h1(fi*4.91+2.0)); float dir=h1(fi*3.2)>0.5?1.0:-1.0;
+      vec2 v=vec2(cos(theta)*dir, -sin(theta))*(0.46+0.75*h1(fi*6.7+8.0));
+      vec2 cur=v*age+vec2(0.0,-0.72*age*age); float pa=max(age-0.095,0.0); vec2 prv=v*pa+vec2(0.0,-0.72*pa*pa);
+      float life=(1.0-age)*(1.0-age); float line=exp(-sdSeg(p,prv,cur)*(92.0+p1*95.0))*life; float c=softDot(p-cur,850.0)*life;
+      sparks+=line*0.9+c*1.45; sparkHot+=c; }
+    a=sparks*m*(0.42+uTransient*0.72+uHigh*0.34); col=mix(uA,uB,0.24); col=mix(col,uC,clamp(sparkHot*1.2,0.0,1.0));
   } else if (k < 34.5) {
     float above = smoothstep(-0.1, 0.55, p.y);
     float field = fbmQ(warp(p*2.2, t*(0.4+p0), 0.3), uQ);
@@ -423,18 +396,18 @@ void main(){
     a = heat*0.28*m;
     col = mix(uA, uC, field);
   } else if (k < 35.5) {
-    vec2 sw = warp(p*vec2(0.7,0.9) + vec2(t*0.04*(p2-0.5), -t*(0.08+p0*0.12)), t*0.2, 0.35);
-    float billow = fbmQ(sw*0.9, uQ);
-    float wisp = fbmQ(sw*2.6 + 8.0, uQ);
-    float rise = smoothstep(-0.8, 0.9, p.y);
-    float smoke = mix(billow, wisp, 0.35+rise*0.4);
-    smoke = smoothstep(0.28, 0.72, smoke) * (1.0-smoothstep(0.55, 1.15, rise)) * (0.35+p1);
-    a = smoke*m*0.62;
-    col = mix(uA, uB, wisp);
+    // Smoke rolls upward in layered turbulent density instead of a flat translucent cloud.
+    vec2 sp=flowWarp(p*0.72+vec2(0.0,-t*(0.055+p0*0.08)),t*0.025,0.34+p2*0.26);
+    float low=fbmQ(sp*2.15,2.0); float detail=fbm(sp*5.1+vec2(4.0,-t*0.12));
+    float plume=smoothstep(0.28,0.76,low*0.78+detail*0.22)*exp(-abs(p.x)*0.42);
+    float base=exp(-max(p.y+0.65,0.0)*0.52); a=plume*base*(0.16+0.48*p0)*m;
+    col=mix(uA,uB,clamp(detail*0.45,0.0,1.0));
   } else if (k < 36.5) {
-    float mist = fbm(vec2(uv.x*1.4+t*(0.04+p0), uv.y*0.6));
-    a = mist*0.22*m*(0.4+p1);
-    col = mix(uA, uC, mist);
+    // Mist is broad, low-frequency and horizontally drifting with soft density pockets.
+    vec2 mp=p*0.48+vec2(t*(0.028+p0*0.055),sin(t*0.08)*0.08);
+    float layer1=fbmQ(mp*2.0,1.5); float layer2=fbmQ(mp*3.1+11.0,1.0);
+    float mist=smoothstep(0.30,0.72,layer1*0.66+layer2*0.34);
+    a=mist*(0.10+0.34*p1)*m*exp(-abs(p.y)*0.34); col=mix(uA,uB,layer2*0.28);
   } else if (k < 37.5) {
     a = 0.35*m;
     col = hueShift(mix(uA,uB,0.5), p0-1.0 + uBass*0.2);
@@ -498,88 +471,101 @@ void main(){
     a = 0.22*m*surge;
     col = mix(uA, uC, surge);
   } else if (k < 50.5) {
-    float drop = fract(uv.x*(40.0+p1*40.0)+hash(vec2(uv.x,0.0))*10.0 - t*(0.8+p0));
-    float rain = step(0.92, drop)*smoothstep(0.0,0.15,fract(uv.y*20.0));
-    a = rain*m*0.7;
-    col = mix(uA, uC, rain);
+    // Rain: depth-varied slanted streaks with intermittent bright droplets.
+    float rain=0.0;
+    for(int i=0;i<18;i++){ float fi=float(i); float lane=(h1(fi*4.7)-0.5)*2.8; float speed=0.75+1.25*h1(fi*8.2+2.0);
+      float yy=1.45-mod(t*speed+h1(fi*3.3)*3.0,3.0); float wind=(p2-0.5)*0.42; vec2 a0=vec2(lane+wind*yy,yy); vec2 b0=a0+vec2(-wind*0.16,-(0.16+p1*0.25));
+      float streak=exp(-sdSeg(p,a0,b0)*(115.0+p1*100.0)); rain+=streak*(0.35+0.65*h1(fi*6.1)); }
+    a=rain*(0.20+p1*0.11)*m*(0.55+uHigh*0.4); col=mix(uA,uC,0.22);
   } else if (k < 51.5) {
     float wet = exp(-abs(uv.y-0.72)*(8.0+p1*10.0))*fbm(vec2(uv.x*8.0, t*0.2+p0));
     a = wet*0.45*m;
     col = mix(uA, uC, wet);
   } else if (k < 52.5) {
-    float flake = hash(floor(uv*(18.0+p0*20.0)+vec2(t*(0.15+p1),0.0)));
-    a = step(0.9, flake)*m*0.6;
-    col = mix(uA, uC, flake);
+    // Snow: independently drifting flakes with depth, soft bloom and non-uniform fall speeds.
+    float snow=0.0;
+    for(int i=0;i<16;i++){ float fi=float(i); float z=0.35+0.65*h1(fi*9.9); float yy=1.35-mod(t*(0.08+p0*0.22)*z+h1(fi*2.2)*2.7,2.7);
+      float xx=(h1(fi*4.3)-0.5)*2.65+sin(t*(0.24+z*0.3)+fi)*0.12*p2; vec2 q=p-vec2(xx,yy);
+      snow+=softDot(q,180.0+z*650.0)*(0.28+0.72*z); }
+    a=snow*m*(0.34+p1*0.25); col=mix(uA,uC,0.45);
   } else if (k < 53.5) {
-    float ash = hash(floor(uv*(12.0+p0*16.0)+vec2(t*0.08, t*0.11)));
-    float glow = step(0.93, ash)*uHigh;
-    a = step(0.84, ash)*m*0.45 + glow*0.3;
-    col = mix(uA, uC, glow);
+    // Ash: irregular, slowly tumbling flakes carried by convection.
+    float ash=0.0;
+    for(int i=0;i<14;i++){ float fi=float(i); float age=fract(t*(0.055+p0*0.16)+h1(fi*4.2)); float yy=-1.25+age*2.55;
+      float xx=(h1(fi*8.7)-0.5)*2.35+sin(t*0.45+fi*1.7)*0.18*(0.4+p2); vec2 q=p-vec2(xx,yy);
+      float tumble=0.28+0.72*abs(sin(t*(1.0+h1(fi)*2.0)+fi)); ash+=softDot(q*vec2(0.72,1.5),310.0)*tumble*sin(3.14159*age); }
+    a=ash*m*(0.22+p1*0.28); col=mix(uA,uB,0.22);
   } else if (k < 54.5) {
-    float mote = hash(floor(uv*(22.0+p1*20.0)+t*0.05));
-    a = step(0.94, mote)*m*0.4;
-    col = mix(uA, uC, mote);
+    // Dust motes: slow suspended particles with depth shimmer, not falling snow.
+    float dust=0.0;
+    for(int i=0;i<12;i++){ float fi=float(i); float xx=(h1(fi*3.1)-0.5)*2.4+sin(t*0.12+fi)*0.15; float yy=(h1(fi*7.2)-0.5)*2.0+cos(t*0.09+fi*1.4)*0.12;
+      float tw=0.38+0.62*pow(0.5+0.5*sin(t*(0.7+h1(fi)*1.8)+fi*2.2),6.0); dust+=softDot(p-vec2(xx,yy),260.0+500.0*h1(fi+4.0))*tw; }
+    a=dust*m*(0.18+p1*0.25); col=mix(uA,uC,0.28);
   } else if (k < 55.5) {
-    float fold = sin(uv.x*(4.0+p2*6.0)+t*(0.15+p0))*0.5+0.5;
-    float curtain = exp(-abs(uv.y-(0.35+p1*0.2))*2.2)*fold;
-    a = curtain*m*0.55;
-    col = mix(uA, uB, fold);
-    col = mix(col, uC, exp(-abs(uv.y-0.3)*8.0));
+    // Aurora curtains: vertically stretched, folded ribbons with layered color and slow organic drift.
+    vec2 ap=flowWarp(p*vec2(0.62,0.34)+vec2(t*(0.018+p0*0.035),0.0),t*0.012,0.22+p2*0.18);
+    float fold=sin(ap.x*7.0+fbm(ap*2.4)*4.0+t*0.16); float ribbon=pow(max(0.0,0.5+0.5*fold),3.2);
+    float veil=smoothstep(0.15,0.82,fbmQ(ap*2.2+9.0,2.0)); float vertical=exp(-abs(p.y)*0.55);
+    a=(ribbon*0.58+veil*0.25)*vertical*m*(0.32+uMid*0.28); col=mix(uA,uB,clamp(0.5+0.5*fold,0.0,1.0)); col=mix(col,uC,ribbon*0.18);
   } else if (k < 56.5) {
-    float haze = fbm(uv*1.2+t*0.02);
-    a = haze*0.18*m*(0.4+p0);
-    col = mix(uA, uB, haze);
+    // Atmospheric haze: broad depth falloff and gently advected density variation.
+    vec2 hp=p*0.31+vec2(t*(0.012+p0*0.025),-t*0.006); float hz=fbmQ(hp*2.0,1.5);
+    float depth=exp(-d*(0.28+p1*0.32)); a=smoothstep(0.24,0.78,hz)*depth*m*(0.10+0.28*p0); col=mix(uA,uB,hz*0.22);
   } else if (k < 57.5) {
     float line = exp(-abs(uv.y-0.55)*(10.0+p1*12.0));
     float wave = 0.5+0.5*sin(uv.x*(10.0+p2*20.0)+t*(0.4+p0));
     a = line*wave*0.5*m;
     col = mix(uA, uC, wave);
   } else if (k < 58.5) {
-    float cau = fbm(uv*(4.0+p0*8.0)+vec2(t*(0.2+p1), t*0.13));
-    float pat = smoothstep(0.45,0.7,cau)*smoothstep(0.85,0.55,cau);
-    a = pat*m*0.55;
-    col = mix(uA, uC, pat);
+    // Caustics: moving intersecting light ridges instead of a generic wave texture.
+    vec2 cp=flowWarp(p*1.35+vec2(t*0.10,-t*0.07),t*0.02,0.18+p2*0.18);
+    float c1=abs(sin(cp.x*8.5+sin(cp.y*5.2+t*0.4))); float c2=abs(sin(cp.y*9.2+sin(cp.x*4.7-t*0.33)));
+    float ridge=pow(1.0-min(c1,c2),7.0+p1*7.0); a=ridge*m*(0.28+uHigh*0.3); col=mix(uA,uC,ridge*0.65);
   } else if (k < 59.5) {
-    float rad = fract(t*(0.35+p0)+uBeat*0.2);
-    float rip = exp(-abs(d-rad*(0.2+p1))* (14.0+p2*16.0));
-    a = rip*m*0.5;
-    col = mix(uA, uC, rip);
+    // Water ripples: multiple decaying rings with subtle turbulence and highlight/underside separation.
+    float rip=0.0; float hi=0.0;
+    for(int i=0;i<5;i++){ float fi=float(i); float age=fract(t*(0.12+p0*0.34)+fi*0.19); float rr=age*(0.35+p1*1.15);
+      float wob=(fbm(p*3.0+fi*4.0+t*0.08)-0.5)*0.06*p2; float edge=abs(d+wob-rr); float ring=exp(-edge*(45.0+p1*45.0))*exp(-age*1.8); rip+=ring; hi+=exp(-edge*95.0)*exp(-age*2.2); }
+    a=rip*m*(0.32+uBeat*0.18); col=mix(uA,uB,clamp(rip*0.35,0.0,1.0)); col=mix(col,uC,clamp(hi*0.5,0.0,1.0));
   } else if (k < 60.5) {
     float lens = exp(-d*(1.2+p1*2.0));
     float fringe = abs(sin(d*(8.0+p0*10.0)+t*0.2));
     a = lens*0.28*m + fringe*lens*0.2;
     col = mix(uA, uC, fringe);
   } else if (k < 61.5) {
-    float cover = smoothstep(0.15, 0.95, fbm(p*(2.0+p1*3.0))+p0*0.35);
-    float branch = pow(abs(sin(ang*8.0+fbm(p)*5.0)), 8.0)*exp(-d*0.6);
-    a = (cover*0.45 + branch*0.35)*m;
-    col = mix(uA, uC, branch);
+    // Frost grows from edges as branching crystalline veins with granular ice fill.
+    float edge=uUseSdf>0.5?exp(-abs(d)*(14.0+p0*22.0)):exp(-abs(d-0.72)*(12.0+p0*20.0));
+    float crystal=pow(abs(sin(ang*(6.0+floor(p2*10.0))+fbm(p*4.2)*5.0)),10.0); float grain=fbm(p*18.0);
+    a=(edge*(0.42+crystal*0.8)+smoothstep(0.72,0.92,grain)*0.16)*m; col=mix(uB,uC,0.55+0.35*crystal);
   } else if (k < 62.5) {
-    float facet = abs(sin(ang*(3.0+floor(p2*6.0)) + d*(4.0+p0)));
-    float grow = smoothstep(1.1, 0.15+p1*0.2, d)*pow(facet, 4.0);
-    a = grow*m;
-    col = mix(uA, uC, facet);
+    // Crystal growth: faceted radial shards with staged extension and bright leading tips.
+    float growth=clamp(fract(t*(0.06+p0*0.15))*1.35,0.0,1.0); float facets=5.0+floor(p2*13.0);
+    float ray=pow(abs(cos(ang*facets)),20.0+p1*18.0); float body=ray*step(d,growth*(0.45+p1*0.7))*exp(-d*0.8);
+    float tip=ray*exp(-abs(d-growth*(0.45+p1*0.7))*48.0); a=(body*0.45+tip*1.1)*m; col=mix(uB,uC,clamp(tip,0.0,1.0));
   } else if (k < 63.5) {
-    float shine = fbm(p*(5.0+p1*6.0)+vec2(t*(0.3+p0),0.0));
-    float ice = smoothstep(0.55,0.8,shine)*smoothstep(0.95,0.65,shine);
-    a = ice*exp(-d*0.35)*m;
-    col = mix(uA, uC, ice);
+    // Ice shimmer: thin moving specular highlights over a cold translucent field.
+    float grain=fbm(p*9.0); float spec=pow(max(0.0,sin((p.x+p.y*0.55)*18.0+t*(0.5+p0*1.7)+grain*4.0)),18.0+p1*16.0);
+    float base=exp(-d*0.75)*0.12; a=(base+spec*(0.32+p2*0.5))*m; col=mix(uB,uC,0.45+0.5*spec);
   } else if (k < 64.5) {
-    float puff = exp(-d*(1.1+p1))*fbm(p*1.6+vec2(t*(0.2+p0),0.0));
-    a = puff*m*0.55;
-    col = mix(uA, uC, puff);
+    // Frozen breath: discrete soft puffs that curl, expand and dissipate.
+    float breath=0.0;
+    for(int i=0;i<6;i++){ float fi=float(i); float age=fract(t*(0.10+p0*0.22)+fi*0.17); vec2 c=vec2(-0.65+age*1.2, (h1(fi)-0.5)*0.42+sin(age*5.0+fi)*0.1*p2);
+      float radius=0.05+age*(0.18+p1*0.22); float q=length(p-c)/radius; breath+=exp(-q*q*1.7)*(1.0-age)*(0.5+0.5*h1(fi+2.0)); }
+    a=breath*m*0.34; col=mix(uA,uC,0.48);
   } else if (k < 65.5) {
-    float id = hash(floor(p*9.0));
-    vec2 w = vec2(sin(t*(0.4+p0)+id*6.0), cos(t*0.33+id*4.0))* (0.3+p1);
-    float fly = exp(-length(p-w)*18.0);
-    float blink = step(0.35, fract(t*(0.6+p2)+id));
-    a = fly*blink*m;
-    col = mix(uA, uC, fly);
+    // Fireflies: organic wandering agents with asynchronous bioluminescent blink envelopes.
+    float flies=0.0; float cores=0.0;
+    for(int i=0;i<12;i++){ float fi=float(i); float sx=(h1(fi*2.3)-0.5)*1.9; float sy=(h1(fi*5.1)-0.5)*1.45;
+      float wx=sin(t*(0.18+0.24*h1(fi+1.0))+fi*1.91)*0.22+sin(t*0.07+fi)*0.08; float wy=cos(t*(0.16+0.27*h1(fi+4.0))+fi*1.27)*0.18;
+      vec2 q=p-vec2(sx+wx,sy+wy); float blink=pow(max(0.0,0.5+0.5*sin(t*(0.7+1.1*h1(fi+8.0))+fi*2.17)),7.0);
+      float core=softDot(q,1100.0)*blink; float halo=softDot(q,95.0)*blink; flies+=core+halo*0.32; cores+=core; }
+    a=flies*m*(0.24+0.55*p2+uHigh*0.12); col=mix(uA,uB,0.24); col=mix(col,uC,clamp(cores,0.0,1.0));
   } else if (k < 66.5) {
-    float spore = hash(floor(p*11.0+t*0.04));
-    float glow = step(0.86, spore)*exp(-d*0.5);
-    a = glow*(0.4+0.4*sin(t*(0.7+p0)+spore*10.0))*m;
-    col = mix(uA, uB, spore);
+    // Bioluminescent spores drift as a denser, softer volumetric swarm with slow pulses.
+    float spores=0.0;
+    for(int i=0;i<16;i++){ float fi=float(i); float age=fract(t*(0.035+p0*0.11)+h1(fi*4.4)); float xx=(h1(fi*3.7)-0.5)*2.2+sin(t*0.15+fi)*0.16; float yy=-1.1+age*2.25+cos(t*0.12+fi*1.3)*0.1;
+      float pulse=0.35+0.65*pow(0.5+0.5*sin(t*(0.35+h1(fi)*0.75)+fi),4.0); spores+=softDot(p-vec2(xx,yy),190.0+350.0*h1(fi+7.0))*pulse; }
+    a=spores*m*(0.20+p1*0.28); col=mix(uA,uB,0.45+0.25*sin(t*0.08));
   } else if (k < 67.5) {
     float rune = exp(-abs(d-0.48)*(12.0+p1*16.0));
     float flow = exp(-abs(fract(ang*3.0 - t*(0.3+p0))-0.5)*18.0);
@@ -592,10 +578,12 @@ void main(){
     a = (ring+core)*m;
     col = mix(uA, uC, core+phase);
   } else if (k < 69.5) {
-    float tend = pow(abs(sin(ang*(3.0+p2*4.0)+fbm(p)*3.0+t*(0.2+p0))), 5.0);
-    tend *= exp(-d*(0.6+p1));
-    a = tend*m;
-    col = mix(uA*0.2, uC, tend*0.3);
+    // Shadow tendrils: multiple curling filaments that grow outward rather than a single radial blob.
+    float tend=0.0;
+    for(int i=0;i<7;i++){ float fi=float(i); float dir=-1.0+2.0*h1(fi*5.2); float len=0.25+0.75*fract(t*(0.08+p0*0.22)+h1(fi*3.7));
+      float yy=mix(-0.8,0.8,h1(fi*8.1)); vec2 a0=vec2(0.0,yy*0.35); vec2 b0=vec2(dir*len,yy+sin(t*0.3+fi)*0.22*p2);
+      tend+=exp(-sdSeg(p,a0,b0)*(20.0+p1*38.0))*exp(-length(p)*0.22); }
+    a=tend*m*0.28; col=mix(uA,vec3(0.0),0.62);
   } else if (k < 70.5) {
     float disc = smoothstep(0.42+p0*0.15, 0.35, d);
     float corona = exp(-abs(d-(0.4+p0*0.12))*(10.0+p1*16.0));
@@ -638,15 +626,18 @@ void main(){
     a = burn*m*0.5 + hot*0.35;
     col = mix(uA, uC, hot);
   } else if (k < 79.5) {
-    float star = hash(floor(uv*(30.0+p0*40.0)));
-    float tw = 0.5+0.5*sin(t*(1.0+p1)+star*20.0);
-    a = step(0.93, star)*tw*m;
-    col = mix(uA, uC, star);
+    // Celestial stars: depth-layered field with rare bright stars and independent twinkle.
+    vec2 cell=floor((p+2.0)*vec2(28.0,18.0)); vec2 local=fract((p+2.0)*vec2(28.0,18.0))-0.5; float seed=hash(cell);
+    float exists=step(0.84-p0*0.08,seed); vec2 ofs=vec2(hash(cell+3.1)-0.5,hash(cell+7.7)-0.5)*0.5;
+    float tw=0.42+0.58*pow(0.5+0.5*sin(t*(0.5+hash(cell+9.0)*2.0)+seed*40.0),8.0);
+    float star=softDot(local-ofs,160.0)*exists*tw; float cross=(exp(-abs((local-ofs).x)*70.0)+exp(-abs((local-ofs).y)*70.0))*star*0.22;
+    a=(star+cross)*m*(0.34+p1*0.5); col=mix(uA,uC,clamp(star,0.0,1.0));
   } else if (k < 80.5) {
-    float cloud = fbm(uv*(1.1+p0)+vec2(t*(0.04+p1), t*0.03));
-    float layer = fbm(uv*2.2-t*0.02);
-    a = cloud*0.45*m + layer*0.15;
-    col = mix(mix(uA,uB,cloud), uC, layer*0.4);
+    // Cosmic nebula: multi-scale domain-warped gas, dark lanes and embedded luminous knots.
+    vec2 np=flowWarp(p*0.58+vec2(t*0.009,-t*0.006),t*0.008,0.48+p2*0.35);
+    float gas=fbmQ(np*2.3,3.0); float wisps=fbmQ(np*5.2+13.0,2.0); float lane=smoothstep(0.34,0.62,abs(gas-wisps));
+    float knots=pow(max(0.0,fbm(np*9.0)-0.66),3.0)*12.0; a=(gas*0.28+wisps*0.18+knots*0.5)*(0.55+0.45*lane)*m;
+    col=mix(uA,uB,clamp(wisps*0.9,0.0,1.0)); col=mix(col,uC,clamp(knots,0.0,0.55));
   } else if (k < 81.5) {
     float mk = uUseMask > 0.5 ? texture2D(uMask, uv).r : 0.0;
     float path = fract(ang/6.2831 - t*(0.25+p0+uMid*0.4));
@@ -663,7 +654,10 @@ void main(){
     a = exp(-d*2.0)*(0.2+m);
     col = mix(uA,uB,0.5);
   }
-  gl_FragColor = vec4(col, clamp(a*uInt,0.0,1.0));
+  // RC49_2_ENGINE_TONEMAP: gentle highlight rolloff shared by every existing effect.
+  float rawA=max(a,0.0); float coreLight=smoothstep(0.72,1.55,rawA);
+  col=mix(col,uC,coreLight*0.14); float outA=1.0-exp(-rawA*1.08);
+  gl_FragColor = vec4(col, clamp(outA*uInt,0.0,1.0));
 }
 `;
 
@@ -936,7 +930,9 @@ export class GlRenderer {
           magicTransient = env.transient; magicBeat = env.beat; magicShock = env.shock;
         }
         gl.uniform2f(gl.getUniformLocation(this.prog, "uRes"), w, h);
-        gl.uniform1f(gl.getUniformLocation(this.prog, "uTime"), t * e.speed * project.masters.motion);
+        // RC49_HOTFIX_FIRE_MOTION: speed 1.00 is now calibrated to natural fire motion.
+        const naturalTimeScale = e.kind === "RealisticFlame" ? 0.68 : 1.0;
+        gl.uniform1f(gl.getUniformLocation(this.prog, "uTime"), t * e.speed * project.masters.motion * naturalTimeScale);
         gl.uniform1f(gl.getUniformLocation(this.prog, "uMod"), mod * project.masters.intensity);
         gl.uniform3f(gl.getUniformLocation(this.prog, "uA"), c[0]*project.masters.brightness, c[1]*project.masters.brightness, c[2]*project.masters.brightness);
         gl.uniform3f(gl.getUniformLocation(this.prog, "uB"), c2[0], c2[1], c2[2]);
@@ -970,7 +966,8 @@ export class GlRenderer {
         gl.uniform1f(gl.getUniformLocation(this.prog, "uApply"), apply === "inside" ? 0 : apply === "outside" ? 2 : 1);
         gl.uniform1f(gl.getUniformLocation(this.prog, "uBoundW"), Number((e as any).boundaryWidth ?? 0.35));
         if (useSdf) {
-          const key = fieldKey(r, project.width, project.height);
+          const baseKey = fieldKey(r, project.width, project.height);
+          const key = r.kind === "Shape" ? `${baseKey}|shape:${r.shape||"rect"}|rot:${r.rotation||0}|corner:${r.cornerRadius||0}|inner:${r.innerRadius||0}|sides:${r.sides||0}` : baseKey;
           if (!this.sdfTex) this.sdfTex = gl.createTexture();
           if (this.sdfKey !== key) {
             let field: { data: Uint8Array; res: number };
@@ -991,11 +988,7 @@ export class GlRenderer {
                     256
                   );
             } else if (r.kind === "Shape") {
-              const hw = (r.width || r.radius * 2) / 2, hh = (r.height || r.radius * 2) / 2;
-              field = buildPathField(
-                [{x:r.x-hw,y:r.y-hh},{x:r.x+hw,y:r.y-hh},{x:r.x+hw,y:r.y+hh},{x:r.x-hw,y:r.y+hh}],
-                true, project.width, project.height, 256
-              );
+              field = buildShapeField(r, project.width, project.height, 256);
             } else {
               field = buildPathField(r.points, !!r.pathClosed || geom === "mask", project.width, project.height, 256);
             }

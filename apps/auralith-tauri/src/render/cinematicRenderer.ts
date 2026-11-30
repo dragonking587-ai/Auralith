@@ -22,6 +22,28 @@ const THREE_DISTORTION_KINDS = new Set<EffectKind>([
   "WaterReflection", "SpatialWarp", "HolographicDistortion"
 ]);
 
+const THREE_PULSE_ENERGY_KINDS = new Set<EffectKind>([
+  "Pulse", "Flicker", "LightSurge", "Strobe", "BreathingGlow", "Afterglow",
+  "EchoPulse", "WaveSweep", "Shockwave", "EnergyFlow", "EnergyRipple"
+]);
+
+const THREE_COLOR_DIGITAL_KINDS = new Set<EffectKind>([
+  "HueShift", "ChromaticPulse", "GlitchLight", "Kaleidoscope", "MirrorFracture",
+  "PixelDissolve", "ScanlinePulse", "RgbSplit", "FilmBurn"
+]);
+
+const THREE_SHADOW_DARK_KINDS = new Set<EffectKind>([
+  "ShadowPulse", "RoomDim", "LocalDim", "ContrastSurge", "ShadowTendrils", "Eclipse", "GravityWell"
+]);
+
+const THREE_ICE_SYMBOL_KINDS = new Set<EffectKind>([
+  "FrostIce", "CrystalGrowth", "IceShimmer", "RuneGlow", "SigilActivation"
+]);
+
+const THREE_ENVIRONMENT_FINAL_KINDS = new Set<EffectKind>([
+  "RealisticFlame", "Rain", "CelestialStars"
+]);
+
 const THREE_LIGHT_OPTICAL_KINDS = new Set<EffectKind>([
   "GlowBloom", "Halo", "LightRays", "GodRays", "LensFlare", "Starburst", "Spotlight",
   "Shimmer", "GlitterSparkle", "NeonGlow", "NeonChase", "PrismaticLight"
@@ -32,7 +54,12 @@ function isThreeKind(kind: EffectKind) {
     THREE_VOLUMETRIC_KINDS.has(kind) ||
     THREE_ELECTRICAL_KINDS.has(kind) ||
     THREE_DISTORTION_KINDS.has(kind) ||
-    THREE_LIGHT_OPTICAL_KINDS.has(kind);
+    THREE_LIGHT_OPTICAL_KINDS.has(kind) ||
+    THREE_PULSE_ENERGY_KINDS.has(kind) ||
+    THREE_COLOR_DIGITAL_KINDS.has(kind) ||
+    THREE_SHADOW_DARK_KINDS.has(kind) ||
+    THREE_ICE_SYMBOL_KINDS.has(kind) ||
+    THREE_ENVIRONMENT_FINAL_KINDS.has(kind);
 }
 
 function isThreeNativePlacement(region: Region, effect: EffectInstance) {

@@ -1,0 +1,61 @@
+name: Reborn cleanup and regression checks
+
+on:
+  pull_request:
+    branches: [tauri/auralith-reborn]
+    paths:
+      - "apps/auralith-tauri/**"
+      - ".github/workflows/reborn-pr-verify.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/auralith-tauri
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/auralith-tauri/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - name: Ensure builds leave source unchanged
+        run: git diff --exit-code
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:ui
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: apps/auralith-tauri
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - run: npm run build
+      - name: Compile and stage virtual camera
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+          Push-Location vcam
+          try {
+            cmd /c "`"$vcvars`" && cl /nologo /LD /EHsc /O2 /DUNICODE /D_UNICODE auralith_reborn_vcam.cpp /link /DEF:auralith_reborn_vcam.def strmiids.lib ole32.lib oleaut32.lib uuid.lib kernel32.lib user32.lib advapi32.lib"
+            if ($LASTEXITCODE -ne 0) { throw "Virtual camera compilation failed" }
+          } finally { Pop-Location }
+          New-Item -ItemType Directory -Force src-tauri/resources | Out-Null
+          Copy-Item vcam/auralith_reborn_vcam.dll src-tauri/resources/ -Force
+      - name: Check Windows desktop code
+        run: cargo check --manifest-path src-tauri/Cargo.toml

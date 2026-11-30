@@ -175,7 +175,6 @@ export function endPoll(rt: PollRuntime, cfg: PollConfig): PollRuntime {
     const withL = { ...stopped, leader };
     return cfg.onEnd === "restore" && cfg.reaction !== "winnerEnd" ? restoreEffects(withL) : applyOverride(withL, cfg);
   }
-  if (cfg.onEnd === "hold") return applyOverride(stopped, cfg);
   return restoreEffects(stopped);
 }
 

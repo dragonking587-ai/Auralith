@@ -10,6 +10,11 @@ import { ThreeDistortionLayer } from "./threeDistortionLayer";
 import { ThreeElectricalLayer } from "./threeElectricalLayer";
 import { ThreeLightOpticalLayer } from "./threeLightOpticalLayer";
 import { ThreeParticleLayer } from "./threeParticleLayer";
+import { ThreePulseEnergyLayer } from "./threePulseEnergyLayer";
+import { ThreeColorDigitalLayer } from "./threeColorDigitalLayer";
+import { ThreeShadowDarkLayer } from "./threeShadowDarkLayer";
+import { ThreeIceSymbolLayer } from "./threeIceSymbolLayer";
+import { ThreeEnvironmentFinalLayer } from "./threeEnvironmentFinalLayer";
 import { ThreeVolumetricLayer } from "./threeVolumetricLayer";
 
 const FULLSCREEN_VERTEX = /* glsl */`
@@ -78,14 +83,14 @@ const FINISH_SHADER = {
       c.rgb += n * grain * mix(0.55, 0.16, clamp(luma, 0.0, 1.0));
       c.rgb = max(c.rgb, vec3(0.0));
       float glowAlpha = clamp(max(max(c.r, c.g), c.b) * 0.72, 0.0, 1.0);
-      float outAlpha = mix(c.a, max(c.a, glowAlpha), overlayMode);
+      float outAlpha = mix(c.a, glowAlpha, overlayMode);
       gl_FragColor = vec4(c.rgb, outAlpha);
     }
   `,
 };
 
 const BLOOM_FRIENDLY = new Set<EffectKind>([
-  "LightSurge", "GlowBloom", "Afterglow", "Halo", "LightRays", "GodRays", "LensFlare", "Starburst", "Spotlight",
+  "Pulse", "Flicker", "LightSurge", "Strobe", "BreathingGlow", "Afterglow", "EchoPulse", "WaveSweep", "Shockwave", "EnergyFlow", "EnergyRipple", "GlowBloom", "Halo", "LightRays", "GodRays", "LensFlare", "Starburst", "Spotlight",
   "MagicEnergy", "Plasma", "VoidEnergy", "Portal", "EnergyBeam", "EnergySparks", "SpectralAura",
   "LightningArc", "ElectricCrawl", "ThunderFlash", "Laser", "RealisticFlame", "Embers", "Sparks",
   "NeonGlow", "NeonChase", "Shimmer", "GlitterSparkle", "PrismaticLight", "Aurora", "IceShimmer", "Fireflies",
@@ -132,6 +137,11 @@ export class CinematicPipelineV2 {
   private electricalLayer: ThreeElectricalLayer;
   private distortionLayer: ThreeDistortionLayer;
   private lightOpticalLayer: ThreeLightOpticalLayer;
+  private pulseEnergyLayer: ThreePulseEnergyLayer;
+  private colorDigitalLayer: ThreeColorDigitalLayer;
+  private shadowDarkLayer: ThreeShadowDarkLayer;
+  private iceSymbolLayer: ThreeIceSymbolLayer;
+  private environmentFinalLayer: ThreeEnvironmentFinalLayer;
   private frameTexture: THREE.FramebufferTexture;
   private sourceMaterial: THREE.MeshBasicMaterial;
   private bloomPass: UnrealBloomPass;
@@ -188,6 +198,11 @@ export class CinematicPipelineV2 {
     this.particleLayer = new ThreeParticleLayer(this.scene);
     this.electricalLayer = new ThreeElectricalLayer(this.scene);
     this.lightOpticalLayer = new ThreeLightOpticalLayer(this.scene);
+    this.pulseEnergyLayer = new ThreePulseEnergyLayer(this.scene);
+    this.colorDigitalLayer = new ThreeColorDigitalLayer(this.scene, sourceCanvas);
+    this.shadowDarkLayer = new ThreeShadowDarkLayer(this.scene, sourceCanvas);
+    this.iceSymbolLayer = new ThreeIceSymbolLayer(this.scene);
+    this.environmentFinalLayer = new ThreeEnvironmentFinalLayer(this.scene);
 
     const supportsHalfFloat = Boolean(gl.getExtension("EXT_color_buffer_float"));
     const target = new THREE.WebGLRenderTarget(2, 2, {
@@ -212,7 +227,7 @@ export class CinematicPipelineV2 {
     this.composer.addPass(this.finishPass);
     this.composer.addPass(new OutputPass());
 
-    console.log("CINEMATIC_PIPELINE_V2_OK engine=three.js layers=distortion,volumetric,particle,electrical,light-optical passes=bloom,chromatic,vignette,grain,color-output");
+    console.log("CINEMATIC_PIPELINE_V2_OK engine=three.js layers=distortion,volumetric,particle,electrical,light-optical,pulse-energy,color-digital,shadow-dark,ice-symbol,environment-final passes=bloom,chromatic,vignette,grain,color-output");
   }
 
   private makeFrameTexture(w: number, h: number) {
@@ -277,7 +292,7 @@ export class CinematicPipelineV2 {
     this.finishPass.uniforms.grain.value = clamp((atmospheric ? 0.008 : 0.0025) * quality + this.audio.high * 0.0025, 0, 0.014);
     this.finishPass.uniforms.vignette.value = clamp((darkFocus ? 0.11 : 0.025) + this.audio.bass * (darkFocus ? 0.025 : 0.008), 0, 0.16);
     this.finishPass.uniforms.vignetteSoftness.value = darkFocus ? 0.42 : 0.50;
-    this.finishPass.uniforms.overlayMode.value = project.backdropDataUrl ? 0.0 : 1.0;
+    this.finishPass.uniforms.overlayMode.value = 1.0;
   }
 
   render(
@@ -296,6 +311,11 @@ export class CinematicPipelineV2 {
     this.particleLayer.update(nativeProject, snapshot, this.width, this.height, viewport, colorOverrides);
     this.electricalLayer.update(nativeProject, snapshot, this.width, this.height, viewport, colorOverrides);
     this.lightOpticalLayer.update(nativeProject, snapshot, this.width, this.height, viewport, colorOverrides);
+    this.pulseEnergyLayer.update(nativeProject, snapshot, this.width, this.height, viewport, colorOverrides);
+    this.colorDigitalLayer.update(nativeProject, snapshot, this.width, this.height, viewport, colorOverrides);
+    this.shadowDarkLayer.update(nativeProject, snapshot, this.width, this.height, viewport, colorOverrides);
+    this.iceSymbolLayer.update(nativeProject, snapshot, this.width, this.height, viewport, colorOverrides);
+    this.environmentFinalLayer.update(nativeProject, snapshot, this.width, this.height, viewport, colorOverrides);
 
     try {
       this.renderer.resetState();
@@ -326,6 +346,11 @@ export class CinematicPipelineV2 {
   dispose() {
     this.distortionLayer.dispose();
     this.lightOpticalLayer.dispose();
+    this.pulseEnergyLayer.dispose();
+    this.colorDigitalLayer.dispose();
+    this.shadowDarkLayer.dispose();
+    this.iceSymbolLayer.dispose();
+    this.environmentFinalLayer.dispose();
     this.electricalLayer.dispose();
     this.volumetricLayer.dispose();
     this.particleLayer.dispose();
