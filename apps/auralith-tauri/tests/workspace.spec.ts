@@ -40,6 +40,9 @@ test('Clean Capture fills the window even when entered from Home', async ({ page
 });
 
 test('backdrop, shape, effects, undo/redo and portable save/open remain functional', async ({ page }) => {
+  // CI renders the full-resolution scene in software while exercising a complete
+  // save/open round trip; retain all assertions but allow that slower renderer.
+  test.setTimeout(90_000);
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.getByRole('button', { name: 'Open Editor', exact: true }).click();
